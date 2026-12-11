@@ -110,6 +110,9 @@ pub struct Options {
     /// Who its saved states belong to: in the GUI, the tab's id; `None`
     /// makes a new id.
     pub owner: Option<String>,
+    /// Its argv[0]; `None`: the module's file name. The GUI gives the name
+    /// of the module the page named, when it runs its Asyncify version.
+    pub argv0: Option<String>,
 }
 
 fn parse_options(args: &[String], save_dir: PathBuf) -> Result<Options> {
@@ -136,7 +139,17 @@ fn parse_options(args: &[String], save_dir: PathBuf) -> Result<Options> {
         rest = &rest[2..];
     }
     let Some((module, args)) = rest.split_first() else { bail!("{USAGE}") };
-    Ok(Options { module: module.into(), args: args.to_vec(), env, preopens, step, save_dir, output: None, owner: None })
+    Ok(Options {
+        module: module.into(),
+        args: args.to_vec(),
+        env,
+        preopens,
+        step,
+        save_dir,
+        output: None,
+        owner: None,
+        argv0: None,
+    })
 }
 
 /// How a run ended.
@@ -153,7 +166,9 @@ pub enum Outcome {
 /// Start a module.
 pub fn start(options: &Options, control: Arc<Control>) -> Result<Outcome> {
     let (module, wasm) = ModuleId::of_file(&options.module)?;
-    let argv0 = options.module.file_name().map_or_else(|| "module".into(), |n| n.to_string_lossy().into_owned());
+    let argv0 = options.argv0.clone().unwrap_or_else(|| {
+        options.module.file_name().map_or_else(|| "module".into(), |n| n.to_string_lossy().into_owned())
+    });
     let mut preopens = Vec::with_capacity(options.preopens.len());
     for (host, guest) in &options.preopens {
         // Absolute, so that a resume works from any directory.
@@ -863,6 +878,7 @@ mod tests {
             save_dir: dir.0.clone(),
             output: None,
             owner: None,
+            argv0: None,
         }
     }
 
@@ -1037,6 +1053,36 @@ mod tests {
         let text = page.text().0;
         assert!(text.starts_with("[note: this command can be paused but not saved"), "{text:?}");
         assert!(text.ends_with("]\ntick 1\n"), "{text:?}");
+    }
+
+    #[test]
+    fn a_plain_command_is_made_savable() {
+        if crate::saved_state::asyncify::find_wasm_opt().is_none() {
+            eprintln!("skipped: Binaryen's wasm-opt is not on the PATH");
+            return;
+        }
+        let dir = TestDir::new("headless-asyncify");
+        let mut options = options(&dir, include_str!("saved_state/testdata/writer.wat"), None);
+        let cache = dir.0.join("cache");
+        let savable = crate::saved_state::asyncify::savable_in(&options.module, &cache).unwrap();
+        assert!(savable.module.starts_with(&cache), "{}", savable.note);
+        assert!(savable.note.contains("transformed"), "{}", savable.note);
+        let again = crate::saved_state::asyncify::savable_in(&options.module, &cache).unwrap();
+        assert_eq!(again.module, savable.module, "the second time it comes from the cache");
+        assert!(again.note.contains("Asyncify version"), "{}", again.note);
+        // The transformed program hibernates and resumes like a prepared one.
+        options.module = savable.module;
+        options.argv0 = Some("writer.wasm".into());
+        let Outcome::Hibernated(path) = start(&options, hibernating_at(14)).unwrap() else { panic!() };
+        assert_eq!(records(&dir).len(), 4);
+        assert_eq!(resume(&path, &dir.0, Control::new(), None).unwrap(), Outcome::Exited(0));
+        assert_complete(&records(&dir));
+        // A module that cannot be saved is left as it is.
+        let threads = dir.0.join("threads.wasm");
+        std::fs::write(&threads, wat::parse_str("(module (memory 1 1 shared))").unwrap()).unwrap();
+        let left = crate::saved_state::asyncify::savable_in(&threads, &cache).unwrap();
+        assert_eq!(left.module, threads);
+        assert!(left.note.contains("cannot be saved"), "{}", left.note);
     }
 
     #[test]

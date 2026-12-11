@@ -101,6 +101,8 @@ a separate, much smaller path through `Wasm` in `src/wasm.rs` and
 | `src/wasm_headless.rs` | Any other core module: `--wasm-headless` without a window, and the same code in a tab with a text page; pause, hibernate, resume | `run`, `start`, `resume`, `Control`, `Program`, `OutputPage` | [15](15-saved-states.md) |
 | `src/saved_state.rs` | Saved-state files: names, header, sections and their checks | `Header`, `StateWriter`, `StateReader`, `file_name` | [15](15-saved-states.md) |
 | `src/saved_state/snapshot.rs` | The wasm state of a core module's instance: export injection, save, restore; Asyncify's buffer | `prepare`, `Layout`, `save`, `Restore` | [15](15-saved-states.md) |
+| `src/saved_state/replay.rs` | Saving a component that reads no clock or random numbers by its inputs, and giving them back after a restart | `deterministic`, `record`, `save`, `load`, `channel_state` | [15](15-saved-states.md#components-saved-by-their-inputs) |
+| `src/saved_state/asyncify.rs` | Making a core module savable when it opens in a tab: Binaryen's Asyncify, cached per module | `savable`, `find_wasm_opt`, `SAVE_POINT_IMPORTS` | [15](15-saved-states.md#preparing-a-command-with-asyncify) |
 | `src/saved_state/wasi.rs` | WASI preview 1 in saved states: journal of open files, reopening them, the program's clock | `add_to_linker`, `FileJournal`, `save`, `restore`, `ProgramClock` | [15](15-saved-states.md) |
 
 The full list of imports and exports is in

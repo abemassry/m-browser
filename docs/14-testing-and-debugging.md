@@ -25,9 +25,9 @@ the instruction test exercises the JIT host and the runner.
 
 ```sh
 # from the m-browser directory
-cargo test --release --offline                  # all 50 tests
+cargo test --release --offline                  # all 54 tests
 cargo test --release --offline qemu_net         # the network's 11, below
-cargo test --release --offline -- saved_state wasm_headless qemu_save   # saved states' 28
+cargo test --release --offline -- saved_state wasm_headless qemu_save   # saved states' 32
 cargo test --release --offline -- tab_program wasm::tests app::tests    # tabs' 6
 cargo test --release --offline -- qemu_gfx qemu_keymap                   # display and keys' 5
 # one test, showing its output:
@@ -42,7 +42,7 @@ on 127.0.0.1, and the saved-state tests write their files under the
 system's temporary directory (`TMPDIR`) and remove them. `--release`
 because they move megabytes; `--offline` needs the crates downloaded
 already (drop it otherwise). The first run builds the whole crate in test
-mode. The 28 saved-state tests are listed in
+mode. The 32 saved-state tests are listed in
 [15-saved-states.md](15-saved-states.md#tests). The others:
 
 | Test | Checks |
@@ -179,9 +179,9 @@ machine, with the multi-threaded build and 4 vCPUs.
     setup tab. In a new tab enter `example.com`: Chromium appears and
     opens it. Enter another address in the same tab, then open a second
     web tab and switch between them ([05-browser-ui.md](05-browser-ui.md#web-tabs)).
-14. Session: with a Markdown page scrolled down, a web tab and an Asyncify
-    command (`ticker.wat` built with `wasm-tools parse`, then
-    `wasm-opt --asyncify -O1`) in tabs, quit. Start again: the focused
+14. Session: with a Markdown page scrolled down, a web tab and a core
+    module (`ticker.wat` built with `wasm-tools parse`; m-browser makes it
+    savable with Asyncify by itself) in tabs, quit. Start again: the focused
     tab loads; the others load when opened; the ticker counts on from
     where it stopped; the Markdown page is scrolled where it was
     ([05-browser-ui.md](05-browser-ui.md#the-session)).

@@ -634,11 +634,7 @@ fn load_qemu_module(engine: &Engine, config: &Config, wasm_path: &str) -> anyhow
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     wasm.hash(&mut hasher);
     speed_engine.precompile_compatibility_hash().hash(&mut hasher);
-    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("m-browser");
+    let cache_dir = cache_dir();
     let path = cache_dir.join(format!("qemu-{:016x}.cwasm", hasher.finish()));
 
     if path.exists() {
@@ -664,6 +660,17 @@ fn load_qemu_module(engine: &Engine, config: &Config, wasm_path: &str) -> anyhow
     }
     // SAFETY: just compiled by precompile_module, with these settings.
     unsafe { wasmtime::Module::deserialize(engine, &compiled) }
+}
+
+/// m-browser's cache: `$XDG_CACHE_HOME/m-browser`, else
+/// `~/.cache/m-browser`. QEMU's compiled module and the Asyncify versions
+/// of programs (saved_state/asyncify.rs) are kept there.
+pub(crate) fn cache_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("m-browser")
 }
 
 /// Write a compiled QEMU module to the cache, keeping only the few most

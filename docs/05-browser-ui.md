@@ -282,6 +282,16 @@ environment, arguments (argv[0] is its file name) or standard input. It
 pauses at its next *save point*: its next call to one of the WASI
 functions that m-browser wraps (writing, reading, sleeping, the clock).
 
+**Every core module can be saved.** To be hibernated, a command must be
+transformed with Binaryen's Asyncify ([15-saved-states.md](15-saved-states.md#preparing-a-command-with-asyncify)).
+`CoreTab::start()` does that itself (`saved_state::asyncify::savable()`):
+a module that is not transformed yet runs as its Asyncify version, which
+`wasm-opt` makes the first time and m-browser caches as
+`<module>-asyncify-<hash>.wasm` in `~/.cache/m-browser/`, where saved
+states made from it find it after a restart. The page's first line says
+what happened. A module that cannot be saved anyway (threads, wasm
+exceptions), or with no `wasm-opt` found (`WASM_OPT`), runs as it is.
+
 **Pitfall:** a program that only computes, calling no WASI function,
 never reaches a save point and runs on while its tab is in the
 background. And a reactor (no `_start`) does not run in a tab: the tab
@@ -406,8 +416,10 @@ checkpoint. It is JSON (serde_json), readable and editable by hand:
 |---|---|---|
 | Markdown page | address, scroll position | fetched again, scrolled where it was |
 | Web page | address | its own QEMU from the web checkpoint, which opens the address again: the page reloads, and its state (scroll, forms) is gone |
-| Core module with save points (a reactor, or a command transformed with Asyncify) | its hibernated state, `<module>-<UTC>-<n>-<tab id>.wasmsavestate` | resumed where it was |
-| Other core module, component | address | started afresh |
+| Core module (transformed with Asyncify by m-browser if needed) | its hibernated state, `<module>-<UTC>-<n>-<tab id>.wasmsavestate` | resumed where it was |
+| Core module that cannot be saved (threads, wasm exceptions, no `wasm-opt`) | address | started afresh |
+| Component that reads no clock and no random numbers (`triangle.wasm`) | the pointer events it received, `<module>-<UTC>-<n>-<tab id>.wasmsavestate` | started afresh and given the same events again, so it is in the same state ([15-saved-states.md](15-saved-states.md#components-saved-by-their-inputs)) |
+| Other component (`breakout.wasm`), or one that received key presses | address | started afresh |
 | `qemu-system-x86_64.wasm`, on `m.qcow2` | address | boots afresh: a checkpoint would freeze `m.qcow2`, and its next boot would break that checkpoint |
 | Web setup | not kept | |
 

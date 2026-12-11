@@ -70,6 +70,26 @@ qemu-wasi repository's docs/known-issues.md.
 - **Programs that never return to wasm cannot be stopped.**  A component
   waiting for input in a host call when its tab is closed keeps its
   thread, and its hidden window, until the browser exits.
+- **Most components cannot be saved over a restart** (`breakout.wasm`):
+  wasmtime 41 gives no way to rebuild a running component's stack, its
+  GPU objects or its resource handles in a new process.  Only a component
+  that reads no clock and no random numbers (`triangle.wasm`) is saved,
+  by its pointer inputs, which are given back after a restart; one that
+  received key presses is not (they are not recorded yet).  Replaying
+  waits for the component to take each input, so a long session takes
+  a while to come back (about 40 ms per click), and may show earlier
+  states for a moment.
+- **Replaying reads wasi-surface-wasmtime's channels through their
+  `Debug` text** (`replay::channel_state()`); a new version of that crate
+  may change it, and replays would then skip inputs (a unit test checks
+  the format).
+- **Core modules in tabs run as their Asyncify version** (made with
+  Binaryen's `wasm-opt`, cached in `~/.cache/m-browser/`), which is
+  bigger (by 6 to 75% in the measurements) and somewhat slower; the first
+  opening of a large module waits for `wasm-opt` (half a minute and about
+  2 GB of memory for 40 MB).  Without `wasm-opt`, or for modules with
+  threads or wasm exceptions, they run as they are and start afresh after
+  a restart.  The cached versions are never deleted.
 - **A component cannot follow the window's size.**  wasi-webgpu-runtime
   configures a component's swap chain once, at the size of its window
   when the component starts, and has no resize path; so a component's

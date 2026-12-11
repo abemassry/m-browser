@@ -672,7 +672,7 @@ impl App {
                         tab.contents = path.to_string_lossy().into_owned();
                         tab.status = format!("running {}", path.display());
                         tab.program = Some(match parent {
-                            Some(parent) => start_program(event_loop, &parent, &path, &tab.id, area, scale),
+                            Some(parent) => start_program(event_loop, &parent, &path, &tab.id, area, scale, None),
                             None => no_window(),
                         });
                     }
@@ -714,7 +714,7 @@ impl App {
                 tab.label = get_heading(&address, "");
                 tab.contents = path.to_string_lossy().into_owned();
                 tab.status = format!("resuming {}", path.display());
-                tab.program = Some(start_saved(event_loop, parent.as_deref(), &path, &tab.id, area));
+                tab.program = Some(start_saved(event_loop, parent.as_deref(), &path, &tab.id, area, scale));
                 tab.saved_state = Some(path);
             }
             PageKind::WebSetup => {
@@ -777,7 +777,7 @@ impl App {
         if let Some(state) = self.tabs[i].saved_state.clone() {
             let parent = self.window.clone();
             let area = self.content.unwrap_or(DEFAULT_AREA);
-            match start_saved(event_loop, parent.as_deref(), &state, &self.tabs[i].id, area) {
+            match start_saved(event_loop, parent.as_deref(), &state, &self.tabs[i].id, area, self.scale) {
                 TabProgram::Failed(message) => {
                     eprintln!("Cannot resume {} ({message}); loading {location} instead", state.display());
                 }
@@ -1282,6 +1282,7 @@ fn start_program(
     owner: &str,
     area: Area,
     scale: f32,
+    replay: Option<crate::saved_state::replay::Replay>,
 ) -> TabProgram {
     let kind = match module_kind(path) {
         Ok(kind) => kind,
@@ -1308,12 +1309,20 @@ fn start_program(
     } else {
         None
     };
-    TabProgram::start(kind, path, owner, window)
+    TabProgram::start(kind, path, owner, window, replay)
 }
 
-/// Resume a saved state in a tab: a hibernated core module, or a QEMU
-/// checkpoint (in a new, hidden child window over the page area).
-fn start_saved(event_loop: &ActiveEventLoop, parent: Option<&Window>, path: &Path, owner: &str, area: Area) -> TabProgram {
+/// Resume a saved state in a tab: a hibernated core module, a component's
+/// saved inputs, or a QEMU checkpoint (in a new, hidden child window over
+/// the page area).
+fn start_saved(
+    event_loop: &ActiveEventLoop,
+    parent: Option<&Window>,
+    path: &Path,
+    owner: &str,
+    area: Area,
+    scale: f32,
+) -> TabProgram {
     use crate::saved_state::{Engine, StateReader};
     let engine = match StateReader::open(path) {
         Ok(reader) => reader.header.engine,
@@ -1328,7 +1337,14 @@ fn start_saved(event_loop: &ActiveEventLoop, parent: Option<&Window>, path: &Pat
             owner,
             area,
         ),
-        (Engine::QemuMigration, None) => TabProgram::Failed("the browser has no window yet".into()),
+        (Engine::InputReplay, Some(parent)) => match crate::saved_state::replay::load(path) {
+            Ok(replay) => {
+                let module = replay.module.clone();
+                start_program(event_loop, parent, &module, owner, area, scale, Some(replay))
+            }
+            Err(e) => TabProgram::Failed(format!("{e:#}")),
+        },
+        (Engine::QemuMigration | Engine::InputReplay, None) => TabProgram::Failed("the browser has no window yet".into()),
     }
 }
 

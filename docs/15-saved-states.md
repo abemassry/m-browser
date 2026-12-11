@@ -20,10 +20,12 @@ program. Terms such as Store, instance, Linker and WASI are explained in
 | Core module run by `--wasm-headless --step` (a reactor) | yes, between steps | yes |
 | Core module run by `--wasm-headless`, transformed with Asyncify | yes, at its WASI calls | yes |
 | Other core modules run by `--wasm-headless` | yes, at their WASI calls | no: no save points |
+| Core modules in the GUI's tabs | yes, at their WASI calls | yes: m-browser transforms them with Asyncify itself ([below](#preparing-a-command-with-asyncify)) |
 | Core modules with threads | cannot run: the runner has no `wasi.thread-spawn` | no |
 | QEMU, multi-threaded build, `--qemu-headless` | yes | checkpoints, resumable several times at once ([QEMU](#qemu-checkpoints)) |
 | QEMU, single-threaded build, `--qemu-headless` | yes | no: QEMU writes its state from a thread |
-| wasi-gfx components (`triangle.wasm`, `breakout.wasm`) | in the GUI, while their tab is in the background (wasmtime epochs) | no ([Limits](#limits)) |
+| wasi-gfx components that read no clock and no random numbers (`triangle.wasm`) | in the GUI, while their tab is in the background (wasmtime epochs) | in the GUI, by their inputs ([below](#components-saved-by-their-inputs)) |
+| Other wasi-gfx components (`breakout.wasm`) | the same | no ([Limits](#limits)) |
 | The GUI's tabs | yes: a tab's program (QEMU, a component, another core module) pauses while the tab is in the background ([05-browser-ui.md](05-browser-ui.md#pausing-kind-by-kind)) | the session: core modules with save points hibernate when the browser quits and resume when their tab is next opened; other tabs come back by address ([05-browser-ui.md](05-browser-ui.md#the-session)) |
 | Web tabs (Chromium in QEMU) | yes | each starts from the one web checkpoint, a QEMU checkpoint saved from the GUI ([05-browser-ui.md](05-browser-ui.md#web-tabs)) |
 
@@ -202,6 +204,26 @@ by the five exports Asyncify adds (`asyncify_start_unwind`,
 
 **Pitfall:** Binaryen needs about 2 GB of memory and half a minute for a
 40 MB module.
+
+**In the browser, m-browser does this itself.** `saved_state::asyncify`
+(`savable()`) transforms a core module when it opens in a tab, unless it
+is transformed already or cannot be saved (`snapshot::prepare()` finds a
+problem): `wasm-opt --asyncify -O1` with
+`--pass-arg=asyncify-imports@...` naming only the save points above
+(`SAVE_POINT_IMPORTS`), so that only code that can reach them is
+instrumented; if `wasm-opt` cannot read the module that way, once more
+with `--all-features`. The output must be recognized as transformed, or
+the module runs as it is. It is cached as
+`<module>-asyncify-<first 16 hex digits of the module's SHA-256>.wasm` in
+m-browser's cache directory (`$XDG_CACHE_HOME/m-browser`, else
+`~/.cache/m-browser`), so the next opening is instant, and the saved
+states made from it (they name that file) resume after a restart.
+`wasm-opt` is `WASM_OPT` if set, else the first on the `PATH`;
+`WASM_OPT=off` turns this off.
+
+**Pitfall:** the cached versions are never deleted: saved states may
+need them. Delete them by hand only together with the states made from
+them.
 
 ## QEMU checkpoints
 
@@ -516,6 +538,41 @@ QEMU's messages start with `[qemu]`; a failed request is reported as
 | `... is damaged (QEMU's state fails its check)`, `... is truncated` | The stream after the manifest is not as written |
 | `loading ... failed: ...` | QEMU could not load the stream, with `info migrate`'s output |
 
+## Components saved by their inputs
+
+A component's running state cannot be saved (see [Limits](#limits)), but
+a component that reads no clock and no random numbers is deterministic:
+given the same inputs in the same order, it reaches the same state. For
+such a component the inputs are the state. `triangle.wasm` is one: a
+click turns its triangle from red to green, another back to red.
+
+```text
+running:   window events -> surface proxy -> component
+                        \-> recorded (saved_state::replay::Input)
+quitting:  module id + recorded inputs -> <module>-<UTC>-<n>-<tab id>.wasmsavestate
+starting:  the component starts afresh; each recorded input is sent once
+           the component listens, and the next only after it took it
+```
+
+| Part | What it does |
+|---|---|
+| `replay::deterministic()` | Refuses a component that imports anything from `wasi:clocks/` or `wasi:random/` (its state could then depend on time) |
+| `ComponentTab::handle_event()` | Records the pointer events passed on: button presses and releases at the pointer's last position, and moves, coalesced to the last of each run (`replay::record()`; the runtime drops moves while its queue is full anyway). A key press marks the component as not savable: winit's key codes cannot be written to a file without a crate feature m-browser does not enable |
+| `ComponentTab::save_for_session()` | On quit: `replay::save()` writes a saved state (`Engine::InputReplay`, `Launch::Component`, a section `INPT` with the inputs). A component with no inputs is not saved: it comes back as it starts |
+| `start_saved()` (app.rs), `replay::load()` | On the next start, when the tab is opened: checks the module's SHA-256, starts the component in its window, and `replay_inputs()` gives the inputs back on a thread of its own. The user's input waits meanwhile |
+| `replay::channel_state()` | Whether a surface channel has listeners and an empty queue. wasi-surface-wasmtime keeps its channels private; their `Debug` output is read instead. Its listener takes an event from the queue only when the component polls, so an empty queue means the component took the last event |
+
+The inputs saved include those the component was resumed with, so a
+session continues over any number of restarts. Closing the tab, or
+loading another page in it, deletes its saved state (`remove_own_state()`).
+
+**Pitfall:** the replayed clicks are drawn as they happen, so a resumed
+component may flash its earlier states for a moment.
+
+**Pitfall:** a component whose state depends on how many frames passed
+(an animation counting frames rather than reading a clock) is not
+covered: frames are not part of the inputs.
+
 ## Limits
 
 - **Components cannot be saved.** After a resume, a component's memory
@@ -523,9 +580,15 @@ QEMU's messages start with `[qemu]`; a failed request is reported as
   numbers (resource handles), and the table that maps them to host
   objects belongs to the component instance inside wasmtime, with no
   API. wasmtime 41 also exposes none of a component's core instances.
-  They can be paused within one process, though: the GUI pauses a
-  component while its tab is in the background, with wasmtime's epochs
-  ([05-browser-ui.md](05-browser-ui.md#pausing-kind-by-kind)).
+  Nor can Asyncify help as it does for core modules: a component's `run`
+  never returns between frames, and the component model forbids calling
+  into a component while it is waiting in a call to the host, which is
+  where m-browser would have to start the unwinding. They can be paused
+  within one process, though: the GUI pauses a component while its tab
+  is in the background, with wasmtime's epochs
+  ([05-browser-ui.md](05-browser-ui.md#pausing-kind-by-kind)); after a
+  restart they start afresh from their address, unless their state is
+  their inputs ([above](#components-saved-by-their-inputs)).
 - **Threads cannot be saved**: their stacks are always live. The
   multi-threaded QEMU is saved by QEMU's own migration instead.
 - **QEMU's checkpoints** hold the guest and its disks, not the world
@@ -554,7 +617,7 @@ See also [known-issues.md](known-issues.md).
 
 ```sh
 # from the m-browser directory
-cargo test --release --offline -- saved_state wasm_headless qemu_save   # the 28 tests below
+cargo test --release --offline -- saved_state wasm_headless qemu_save   # the 32 tests below
 ```
 
 | Test | Checks |
@@ -582,6 +645,10 @@ cargo test --release --offline -- saved_state wasm_headless qemu_save   # the 28
 | `wasm_headless::tests::output_goes_to_the_page_and_the_owner_names_saves` | A program's standard output on an `OutputPage`, a given owner id in the saved state's name, and the resumed run's output on a new page |
 | `wasm_headless::tests::a_ticker_prints_to_its_page` | `ticker.wat` prints to its page and stops at its next save point when told to quit |
 | `wasm_headless::tests::a_page_keeps_its_last_lines` | An `OutputPage` drops its oldest lines, at a line start, and adds notes on a line of their own |
+| `saved_state::replay::tests::moves_are_coalesced` | Runs of pointer moves keep only their last |
+| `saved_state::replay::tests::inputs_round_trip_and_changed_modules_are_refused` | Inputs written and read back; a changed component refused; a component importing a clock not deterministic |
+| `saved_state::replay::tests::channel_states_are_read_from_a_real_proxy` | `channel_state()` on a real surface proxy's `Debug` text, a busy queue and a locked channel |
+| `wasm_headless::tests::a_plain_command_is_made_savable` | `asyncify::savable_in()` transforms `writer.wat` with `wasm-opt` and caches it; the second call uses the cache; the result hibernates and resumes like a prepared program; a module with threads is left as it is. Skipped without `wasm-opt` on the `PATH` |
 | `qemu_save::tests::info_block_gives_the_writable_disks` | `info block` output: read-only and empty drives are skipped |
 | `qemu_save::tests::drive_arguments_are_rewritten` | `-drive` options with `,,`, finding a disk's argument, removing `-incoming` |
 | `qemu_save::tests::paths_map_between_host_and_qemu` | Paths through the preopens, both ways |

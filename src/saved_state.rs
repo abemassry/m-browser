@@ -24,6 +24,8 @@
 //! `snapshot`). The CRC32 of each part detects a damaged file before any of
 //! it is used.
 
+pub mod asyncify;
+pub mod replay;
 pub mod snapshot;
 pub mod wasi;
 
@@ -47,6 +49,7 @@ pub const TAG_GLOBALS: [u8; 4] = *b"GLOB";
 pub const TAG_TABLES: [u8; 4] = *b"TABL";
 pub const TAG_MEMORY: [u8; 4] = *b"MEMO";
 pub const TAG_QEMU: [u8; 4] = *b"QEMU";
+pub const TAG_INPUT: [u8; 4] = *b"INPT";
 pub const TAG_END: [u8; 4] = *b"END\0";
 
 /// Which engine saved a state, and so which one can resume it.
@@ -57,6 +60,9 @@ pub enum Engine {
     /// `qemu_save`: QEMU's own migration stream, written into the file
     /// after the manifest, and the frozen disk images it goes with.
     QemuMigration,
+    /// `replay`: the input events a component received; it is resumed by
+    /// running it afresh and giving it the same events again.
+    InputReplay,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +110,8 @@ pub enum Launch {
     Core(CoreLaunch),
     /// QEMU, started by `wasm::run_wasm_module` (qemu_save.rs).
     Qemu(QemuLaunch),
+    /// A wasi-gfx component run in a tab (tab_program.rs).
+    Component,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

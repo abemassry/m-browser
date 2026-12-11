@@ -280,11 +280,12 @@ cargo test --release --offline
 ```
 
 This builds a test version of m-browser (slow the first time) and runs its
-50 unit tests: 11 for the guest's network, 28 for saved states and the
+54 unit tests: 11 for the guest's network, 32 for saved states and the
 text pages of core modules, 6 for tabs (telling modules and addresses
 apart, pausing a component's wasm code, the session file, cleaning up web
 disks), and 5 for QEMU's display and keys. They need no network access
-and no privileges, and end with `test result: ok. 50 passed`. There is no
+and no privileges (one is skipped without Binaryen's `wasm-opt`), and end
+with `test result: ok. 54 passed`. There is no
 automated GUI test: before committing anything that reaches QEMU or the
 tabs, do the
 [smoke test](14-testing-and-debugging.md#smoke-test-of-the-gui). QEMU's

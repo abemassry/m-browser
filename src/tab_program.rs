@@ -31,6 +31,7 @@ use winit::window::{Window, WindowId};
 use crate::qemu_gfx::{self, GfxEventQueue, InputEvent};
 use crate::qemu_save::{QemuControl, Report, Request, Saving};
 use crate::wasm::{ComponentControl, Wasm};
+use crate::saved_state::replay::{self, Input, Replay};
 use crate::wasm_headless::{self, Command, Control, Outcome, OutputPage};
 use crate::winit_wasi::{MyWindowWrapper, WinitEventToSurfaceProxy};
 
@@ -152,12 +153,22 @@ impl TabProgram {
     /// Start the module at `path` for the tab whose id is `owner` (it names
     /// the program's saved states). `window` is its child window, for the
     /// kinds that draw (`ModuleKind::needs_window`).
-    pub fn start(kind: ModuleKind, path: &Path, owner: &str, window: Option<Arc<Window>>) -> TabProgram {
+    /// A component may come with `replay`, the inputs it was saved with
+    /// (saved_state/replay.rs).
+    pub fn start(
+        kind: ModuleKind,
+        path: &Path,
+        owner: &str,
+        window: Option<Arc<Window>>,
+        replay: Option<Replay>,
+    ) -> TabProgram {
         let started = match (kind, window) {
             (ModuleKind::Qemu, Some(window)) => {
                 Ok(TabProgram::Qemu(QemuTab::start(QemuStart::Boot(path.to_path_buf()), owner, window)))
             }
-            (ModuleKind::Component, Some(window)) => ComponentTab::start(path, window).map(TabProgram::Component),
+            (ModuleKind::Component, Some(window)) => {
+                ComponentTab::start(path, owner, window, replay).map(TabProgram::Component)
+            }
             (ModuleKind::Core, _) => Ok(TabProgram::Core(CoreTab::start(path, owner))),
             (_, None) => Err(anyhow::anyhow!("it draws, but has no window to draw into")),
         };
@@ -200,19 +211,21 @@ impl TabProgram {
         match self {
             TabProgram::Qemu(qemu) => qemu.tick(),
             TabProgram::Core(core) => core.hibernated.lock().unwrap().take().into_iter().map(Ok).collect(),
+            TabProgram::Component(component) => component.saved.take().into_iter().map(Ok).collect(),
             _ => Vec::new(),
         }
     }
 
     /// Before the browser quits: save what can be saved for the next start.
-    /// Only core modules with save points do (they hibernate; `tick` then
-    /// returns the file). QEMU's tabs come back by their address: a web tab
-    /// from the web checkpoint, which costs no disk space, where a
-    /// checkpoint of its own would take about 1 GB. Components cannot be
-    /// saved. Returns whether a saved state is coming.
+    /// Core modules hibernate; a component whose state is its inputs writes
+    /// them (`tick` then returns the file). QEMU's tabs come back by their
+    /// address: a web tab from the web checkpoint, which costs no disk
+    /// space, where a checkpoint of its own would take about 1 GB. Returns
+    /// whether a saved state is coming.
     pub fn save_for_session(&mut self) -> bool {
         match self {
             TabProgram::Core(core) => core.save_for_session(),
+            TabProgram::Component(component) => component.save_for_session(),
             _ => false,
         }
     }
@@ -908,14 +921,30 @@ pub struct ComponentTab {
     /// Where the window was moved last (`move_window`). Its size never
     /// changes (see `TabProgram::place`).
     placed: Option<(i32, i32)>,
+    /// The module, the tab's id and the saves so far: what a saved state
+    /// names.
+    module: PathBuf,
+    owner: String,
+    counter: u32,
+    /// The inputs it received, starting with those it was resumed with
+    /// (saved_state/replay.rs).
+    inputs: Vec<Input>,
+    /// The pointer's last position over the window, for button events.
+    cursor: (f64, f64),
+    /// Why it cannot be saved by its inputs, if so.
+    unsavable: Option<String>,
+    /// Set while the saved inputs are given back: the user's input waits.
+    replaying: Arc<AtomicBool>,
+    /// The state written by `save_for_session`, until `tick` hands it over.
+    saved: Option<PathBuf>,
 }
 
 impl ComponentTab {
-    fn start(path: &Path, window: Arc<Window>) -> Result<ComponentTab> {
+    fn start(path: &Path, owner: &str, window: Arc<Window>, saved: Option<Replay>) -> Result<ComponentTab> {
         let control = ComponentControl::new()?;
         let surface = wasi_surface_wasmtime::Surface::new(Box::new(MyWindowWrapper(window.clone())));
         let proxy = surface.proxy();
-        let status = Status::new("running");
+        let status = Status::new(if saved.is_some() { "resuming: giving it its saved inputs" } else { "running" });
         // Set once the component has ended and dropped its surface: from
         // then on, wasi-gfx-runtime panics on any event or frame for it.
         let finished = Arc::new(AtomicBool::new(false));
@@ -945,7 +974,7 @@ impl ComponentTab {
         // paused: a paused component that waits for its next frame (as
         // drawing programs usually do) simply gets none.
         {
-            let (proxy, control) = (proxy.clone(), control.clone());
+            let (proxy, control, finished) = (proxy.clone(), control.clone(), finished.clone());
             std::thread::spawn(move || loop {
                 if finished.load(Ordering::Relaxed) {
                     break;
@@ -964,6 +993,20 @@ impl ComponentTab {
                 std::thread::sleep(Duration::from_millis(16));
             });
         }
+        let (counter, inputs) = saved.map_or((0, Vec::new()), |saved| (saved.counter, saved.inputs));
+        let replaying = Arc::new(AtomicBool::new(!inputs.is_empty()));
+        if !inputs.is_empty() {
+            let (proxy, control, status, replaying, finished) =
+                (proxy.clone(), control.clone(), status.clone(), replaying.clone(), finished.clone());
+            let inputs = inputs.clone();
+            std::thread::spawn(move || {
+                replay_inputs(&proxy, &inputs, &control, &finished);
+                replaying.store(false, Ordering::Relaxed);
+                if !finished.load(Ordering::Relaxed) {
+                    status.set("running");
+                }
+            });
+        }
         Ok(ComponentTab {
             window,
             control,
@@ -971,7 +1014,37 @@ impl ComponentTab {
             thread,
             status,
             placed: None,
+            module: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            owner: owner.to_string(),
+            counter,
+            inputs,
+            cursor: (0.0, 0.0),
+            unsavable: replay::deterministic(path).err(),
+            replaying,
+            saved: None,
         })
+    }
+
+    /// Write its inputs into a saved state, if its state is its inputs.
+    fn save_for_session(&mut self) -> bool {
+        if let Some(why) = &self.unsavable {
+            println!("{} is not saved: {why}", self.module.display());
+            return false;
+        }
+        if self.inputs.is_empty() {
+            return false; // it comes back as it starts
+        }
+        match replay::save(&self.module, &self.owner, self.counter + 1, &self.inputs, &save_dir()) {
+            Ok(path) => {
+                self.counter += 1;
+                self.saved = Some(path);
+                true
+            }
+            Err(e) => {
+                eprintln!("Cannot save {}: {e:#}", self.module.display());
+                false
+            }
+        }
     }
 
     fn pause(&mut self) {
@@ -1008,6 +1081,10 @@ impl ComponentTab {
         if !pass || self.thread.is_finished() {
             return;
         }
+        let input = matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::KeyboardInput { .. });
+        if input && self.replaying.load(Ordering::Relaxed) {
+            return; // the saved inputs come first
+        }
         // wasi-gfx-runtime panics when an event channel is full (a
         // component that does not read its events) or closed (one that has
         // ended): stop forwarding then, rather than take the browser down.
@@ -1016,8 +1093,90 @@ impl ComponentTab {
         });
         if failed {
             self.events = None;
+            return;
+        }
+        // What it received, as the proxy passed it on.
+        let (x, y) = self.cursor;
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                replay::record(&mut self.inputs, Input::PointerMove { x: position.x, y: position.y });
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
+                replay::record(&mut self.inputs, Input::PointerDown { x, y })
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, .. } => {
+                replay::record(&mut self.inputs, Input::PointerUp { x, y })
+            }
+            WindowEvent::KeyboardInput { .. } if self.unsavable.is_none() => {
+                self.unsavable = Some("it received key presses, which m-browser cannot record yet".into());
+            }
+            _ => {}
         }
     }
+}
+
+/// Give a resumed component its saved inputs, in order. An input is sent
+/// once the component listens on its channel, and the next only after the
+/// component took it (its channel's queue is empty): the runtime's channels
+/// drop events while nobody listens, and keep only a few. Waits do not run
+/// out while the tab is paused.
+fn replay_inputs(proxy: &wasi_surface_wasmtime::SurfaceProxy, inputs: &[Input], control: &ComponentControl, finished: &AtomicBool) {
+    use wasi_surface_wasmtime::PointerEvent;
+    let gone = || finished.load(Ordering::Relaxed) || control.is_stopped();
+    // Wait, up to `limit` of unpaused time, for the channel to be in a state.
+    let wait = |channel: &str, limit: Duration, ready: &dyn Fn(usize, bool) -> bool| -> bool {
+        let mut waited = Duration::ZERO;
+        while waited < limit {
+            if gone() {
+                return false;
+            }
+            if let Some((receivers, empty)) = replay::channel_state(&format!("{proxy:?}"), channel) {
+                if ready(receivers, empty) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            if !control.is_paused() {
+                waited += Duration::from_millis(10);
+            }
+        }
+        false
+    };
+    for input in inputs {
+        let (channel, event, moves) = match *input {
+            Input::PointerDown { x, y } => ("pointer_down_sender", PointerEvent { x, y }, false),
+            Input::PointerUp { x, y } => ("pointer_up_sender", PointerEvent { x, y }, false),
+            Input::PointerMove { x, y } => ("pointer_move_sender", PointerEvent { x, y }, true),
+        };
+        if moves {
+            // The runtime drops moves too when nobody listens or its queue is
+            // full: send one only to a listener, and never wait for it.
+            if replay::channel_state(&format!("{proxy:?}"), channel).is_none_or(|(receivers, _)| receivers == 0) {
+                continue;
+            }
+        } else if !wait(channel, Duration::from_secs(15), &|receivers, _| receivers > 0) {
+            if gone() {
+                return;
+            }
+            eprintln!("[replay] the component never listened on {channel}; skipping that input");
+            continue;
+        }
+        let sent = std::panic::catch_unwind(AssertUnwindSafe(|| match *input {
+            Input::PointerDown { .. } => proxy.pointer_down(event),
+            Input::PointerUp { .. } => proxy.pointer_up(event),
+            Input::PointerMove { .. } => proxy.pointer_move(event),
+        }));
+        if sent.is_err() {
+            return;
+        }
+        if !moves && !wait(channel, Duration::from_secs(3), &|_, empty| empty) && gone() {
+            return;
+        }
+        // A frame or two to act on it before the next.
+        std::thread::sleep(Duration::from_millis(if moves { 5 } else { 40 }));
+    }
+    println!("[replay] gave the component its {} saved inputs", inputs.len());
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,19 +1204,35 @@ fn save_dir() -> PathBuf {
 }
 
 impl CoreTab {
+    /// Start the module at `path`. A command that cannot be saved yet runs
+    /// as its Asyncify version, which m-browser makes with Binaryen's
+    /// `wasm-opt` the first time (saved_state/asyncify.rs), so that every
+    /// core module's tab can hibernate when the browser quits.
     fn start(path: &Path, owner: &str) -> CoreTab {
-        let options = wasm_headless::Options {
-            module: path.to_path_buf(),
-            args: Vec::new(),
-            env: Vec::new(),
-            preopens: Vec::new(),
-            step: None,
-            save_dir: save_dir(),
-            output: None,
-            owner: Some(owner.to_string()),
-        };
+        let (path, owner) = (path.to_path_buf(), owner.to_string());
         CoreTab::spawn(move |control, output| {
-            wasm_headless::start(&wasm_headless::Options { output: Some(output), ..options }, control)
+            let module = match crate::saved_state::asyncify::savable(&path) {
+                Ok(savable) => {
+                    output.note(&savable.note);
+                    savable.module
+                }
+                Err(e) => {
+                    output.note(&format!("{e:#}"));
+                    path.clone()
+                }
+            };
+            let options = wasm_headless::Options {
+                module,
+                args: Vec::new(),
+                env: Vec::new(),
+                preopens: Vec::new(),
+                step: None,
+                save_dir: save_dir(),
+                output: Some(output),
+                owner: Some(owner),
+                argv0: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            };
+            wasm_headless::start(&options, control)
         })
     }
 
