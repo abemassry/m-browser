@@ -3,6 +3,8 @@ mod egui_tools;
 mod headless;
 mod qemu_gfx;
 mod qemu_jit;
+mod qemu_jit_disk;
+mod qemu_jit_merge;
 mod qemu_keymap;
 mod qemu_net;
 mod qemu_profile;

@@ -642,6 +642,39 @@ pub struct Resume {
     state: QemuState,
 }
 
+/// The translation buffer m-browser gives QEMU, in MiB, unless
+/// QEMU_TB_SIZE says otherwise. Each TB is a whole wasm module, so the
+/// buffer fills fast: with 256 MiB, loading web pages in Chromium flushed it
+/// (throwing away every translation, to be translated, decoded and
+/// interpreted again) every 20 to 30 s; with 512 MiB not once, and pages
+/// came 25% sooner. Costs about 400 MiB more host memory than 256.
+pub const DEFAULT_TB_SIZE_MIB: u32 = 512;
+
+/// QEMU_TB_SIZE=<MiB>, else `DEFAULT_TB_SIZE_MIB`: the size of QEMU's
+/// translation buffer in `-accel tcg,tb-size=N`, in place of the one in
+/// `args`, for new QEMUs and resumed ones alike (a checkpoint does not
+/// include the buffer: it is rebuilt as the resumed guest runs, so older
+/// checkpoints get the bigger buffer too).
+pub fn apply_tb_size(args: &mut [String]) {
+    let mib = std::env::var("QEMU_TB_SIZE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(DEFAULT_TB_SIZE_MIB);
+    set_tb_size(args, mib);
+}
+
+/// Make `-accel tcg,...` ask for a translation buffer of `mib` MiB.
+fn set_tb_size(args: &mut [String], mib: u32) {
+    for i in 1..args.len() {
+        if args[i - 1] == "-accel" && args[i].starts_with("tcg") {
+            let options: Vec<String> = args[i]
+                .split(',')
+                .filter(|o| !o.starts_with("tb-size="))
+                .map(str::to_string)
+                .chain([format!("tb-size={mib}")])
+                .collect();
+            args[i] = options.join(",");
+        }
+    }
+}
+
 /// Read and check a QEMU checkpoint: its manifest, its module, its state
 /// stream and its frozen disk images.
 pub fn prepare_resume(path: &Path) -> Result<Resume> {
@@ -659,17 +692,35 @@ pub fn prepare_resume(path: &Path) -> Result<Resume> {
         section.end()?;
     }
     let state = state.with_context(|| format!("{} has no QEMU section", path.display()))?;
-    let (module, _) = ModuleId::of_file(Path::new(&header.module.path))
-        .with_context(|| format!("cannot read {}, the QEMU the checkpoint was saved from", header.module.path))?;
-    if module.sha256 != header.module.sha256 {
-        bail!(
-            "{} has changed since the checkpoint was saved (SHA-256 {} then, {} now); a checkpoint resumes only \
-             with the QEMU that saved it",
-            module.path,
-            header.module.sha256_hex(),
-            module.sha256_hex()
-        );
-    }
+    // QEMU_RESUME_WITH=<wasm>: resume with another build of QEMU, unchecked.
+    // The state is QEMU's migration stream (guest memory and devices), which
+    // another build of the same QEMU version and machine can load: for
+    // measuring a change to QEMU's code generator on a checkpoint, say.
+    let module_path = match std::env::var("QEMU_RESUME_WITH") {
+        Ok(other) => {
+            let other = std::fs::canonicalize(&other).with_context(|| format!("QEMU_RESUME_WITH: cannot open {other}"))?;
+            eprintln!(
+                "[qemu] QEMU_RESUME_WITH: resuming with {} instead of {}, which saved the checkpoint",
+                other.display(),
+                header.module.path
+            );
+            other
+        }
+        Err(_) => {
+            let (module, _) = ModuleId::of_file(Path::new(&header.module.path))
+                .with_context(|| format!("cannot read {}, the QEMU the checkpoint was saved from", header.module.path))?;
+            if module.sha256 != header.module.sha256 {
+                bail!(
+                    "{} has changed since the checkpoint was saved (SHA-256 {} then, {} now); a checkpoint resumes only \
+                     with the QEMU that saved it",
+                    module.path,
+                    header.module.sha256_hex(),
+                    module.sha256_hex()
+                );
+            }
+            PathBuf::from(&header.module.path)
+        }
+    };
     for disk in &state.disks {
         for saved in &disk.chain {
             let now = FileIdentity::of(Path::new(&saved.host_path))?;
@@ -699,8 +750,9 @@ pub fn prepare_resume(path: &Path) -> Result<Resume> {
         bail!("{} is damaged (QEMU's state fails its check)", path.display());
     }
     let mut args = launch.args;
+    apply_tb_size(&mut args);
     args.extend(["-incoming".to_string(), "defer".to_string()]);
-    Ok(Resume { path, module: PathBuf::from(&header.module.path), args, preopens: launch.preopens, state })
+    Ok(Resume { path, module: module_path, args, preopens: launch.preopens, state })
 }
 
 impl Saver {
@@ -871,5 +923,19 @@ mod tests {
         let chain = image_chain(&dir.0.join("top.qcow2"), &preopens).unwrap();
         let names: Vec<String> = chain.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["top.qcow2", "mid.qcow2", "base.raw"]);
+    }
+
+    #[test]
+    fn the_translation_buffer_size_is_replaced() {
+        let mut args: Vec<String> =
+            ["-m", "1024", "-accel", "tcg,tb-size=256,thread=multi", "-smp", "4"].map(String::from).to_vec();
+        set_tb_size(&mut args, 1024);
+        assert_eq!(args[3], "tcg,thread=multi,tb-size=1024");
+        let mut plain: Vec<String> = ["-accel", "tcg"].map(String::from).to_vec();
+        set_tb_size(&mut plain, 512);
+        assert_eq!(plain[1], "tcg,tb-size=512");
+        let mut none: Vec<String> = ["-accel", "kvm", "tcg"].map(String::from).to_vec();
+        set_tb_size(&mut none, 512);
+        assert_eq!(none, ["-accel", "kvm", "tcg"]);
     }
 }

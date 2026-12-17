@@ -470,7 +470,7 @@ pub fn run_wasm_module(
 
     if let Some(memory_type) = shared_memory_type {
         if profiling {
-            eprintln!("[qemu] QEMU_PROFILE does not follow the multi-threaded QEMU's vCPU threads");
+            eprintln!("[qemu] QEMU_PROFILE: each vCPU thread reports separately ([qemu-profile vCPU N])");
         }
         let memory = wasmtime::SharedMemory::new(&engine, memory_type)
             .context("creating QEMU's shared memory")?;
@@ -928,17 +928,21 @@ fn report_jit_stats(store_jit: &qemu_jit::QemuJitState) {
     let maps = process_map_count().map_or_else(|| "?".into(), |n| n.to_string());
     let jit = store_jit.cache.lock().unwrap();
     eprintln!(
-        "[qemu-jit] compiled {} TBs in {:.1} s total, {} in the background ({:.1} s of other threads), \
+        "[qemu-jit] compiled {} TBs in {:.1} s total, {} in the background in {} modules ({:.1} s of other threads), \
          {} reused from cache, {} loads shared an instance; {} instances in the store; {} memory mappings",
         jit.stats_compiled,
         jit.stats_compile_time.as_secs_f64(),
         jit.background_compiled(),
+        jit.background_batches(),
         jit.background_compile_time().as_secs_f64(),
         jit.stats_cache_hits,
         store_jit.stats_shared,
         store_jit.instances_in_store,
         maps
     );
+    if let Some(disk) = &jit.disk {
+        eprintln!("[qemu-jit] {}", disk.report());
+    }
     if std::env::var_os("QEMU_JIT_STATS").is_some() {
         let labels = ["<512B", "<1K", "<2K", "<4K", ">=4K"];
         let parts: Vec<String> = jit

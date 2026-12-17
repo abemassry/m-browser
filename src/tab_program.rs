@@ -524,16 +524,9 @@ impl QemuTab {
         saved
     }
 
-    /// Have the guest's Chromium open `url`: Ctrl+L moves the keyboard to
-    /// its address bar and selects what is there; then the address, and
-    /// Enter. QEMU's display delivers the keys a few at a time.
+    /// Have the guest's Chromium open `url` (`qemu_keymap::spawn_url_typist`).
     fn type_url(&mut self, url: &str) {
-        use crate::qemu_keymap::{chord_events, text_events, KEY_L, KEY_LEFTCTRL};
-        let mut events = chord_events(KEY_LEFTCTRL, KEY_L);
-        events.extend(text_events(&format!("{url}\n")));
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.extend(events);
-        }
+        crate::qemu_keymap::spawn_url_typist(self.queue.clone(), url.to_string());
         self.note = Some(format!("opening {url}"));
     }
 
@@ -768,7 +761,7 @@ fn default_preopens() -> Vec<(String, String)> {
 /// QEMU's arguments for booting `disk`, a qcow2 image in the working
 /// directory, with the network option `nic`.
 fn boot_args(disk: &str, nic: &str) -> Vec<String> {
-    [
+    let mut args = [
         "qemu-system-x86_64",
         "-L", "/bios",
         "-drive", &format!("file=/data/{disk},format=qcow2"),
@@ -780,12 +773,13 @@ fn boot_args(disk: &str, nic: &str) -> Vec<String> {
         // 1 GiB none of that happens. (QEMU's memory, which includes this,
         // must stay well under wasm32's 4 GiB.)
         "-m", "1024",
-        // 256 MiB of translated code. When the buffer fills up, QEMU
-        // discards all translations and has to translate (and the host
-        // recompile) its working set again; with 64 MiB that happened every
-        // few seconds while the desktop started, and it reached the desktop
-        // a minute later. Costs ~400 MiB more host memory.
-        "-accel", "tcg,tb-size=256",
+        // Translated code: the size is set by apply_tb_size() below
+        // (qemu_save::DEFAULT_TB_SIZE_MIB, 512 MiB, or QEMU_TB_SIZE). When
+        // the buffer fills up, QEMU discards all translations and has to
+        // translate its working set again; with 64 MiB that happened every
+        // few seconds while the desktop started, and with 256 MiB every
+        // 20-30 s while Chromium loaded pages.
+        "-accel", "tcg,tb-size=512",
         // A USB tablet reports absolute positions, so the guest pointer
         // follows the host pointer exactly (needed for X). XHCI rather than
         // UHCI: no 1 kHz polling timer.
@@ -803,7 +797,9 @@ fn boot_args(disk: &str, nic: &str) -> Vec<String> {
     ]
     .iter()
     .map(|a| a.to_string())
-    .collect()
+    .collect::<Vec<_>>();
+    crate::qemu_save::apply_tb_size(&mut args);
+    args
 }
 
 /// Copy `m.qcow2` to a new file, `m-web-<UTC time>.qcow2`, for the web

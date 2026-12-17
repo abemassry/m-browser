@@ -89,7 +89,9 @@ a separate, much smaller path through `Wasm` in `src/wasm.rs` and
 | `src/egui_tools.rs` | egui drawn with wgpu | `EguiRenderer` | [05](05-browser-ui.md) |
 | `src/winit_wasi.rs` | A winit window as a wasi-gfx surface | `MyWindowWrapper` | [05](05-browser-ui.md), [09](09-display-and-input.md) |
 | `src/wasm.rs` | Running wasm: the component runtime and the QEMU runner | `Wasm`, `ComponentControl`, `run_wasm_module`, `load_qemu_module`, `run_qemu_reactor`, `migrate_store` | [06](06-qemu-runner.md) |
-| `src/qemu_jit.rs` | Translation blocks to native code; the data of every QEMU Store | `JitCache`, `BackgroundCompiler`, `QemuJitState`, `QemuHostState`, `GuestMem`, `with_guest`, `add_jit_to_linker` | [07](07-jit-host.md) |
+| `src/qemu_jit.rs` | Translation blocks to native code; the data of every QEMU Store | `JitCache`, `TbCompiler`, `TbBatch`, `TbCode`, `BackgroundCompiler`, `QemuJitState`, `QemuHostState`, `GuestMem`, `with_guest`, `add_jit_to_linker` | [07](07-jit-host.md) |
+| `src/qemu_jit_disk.rs` | Compiled TBs kept on disk from one QEMU session to the next | `DiskCache` | [07](07-jit-host.md#the-disk-cache-compiled-tbs-across-sessions-srcqemu_jit_diskrs) |
+| `src/qemu_jit_merge.rs` | Several TB modules merged into one, so that a batch of TBs costs one module's memory mappings and compile | `merge`, `export_name` | [07](07-jit-host.md#batches-many-tbs-in-one-module-srcqemu_jit_mergers) |
 | `src/qemu_threads.rs` | wasi-threads for the multi-threaded QEMU | `QemuThreads`, `SharedWasi`, `run_vcpu`, `add_threads_to_linker` | [08](08-threads.md) |
 | `src/qemu_gfx.rs` | QEMU's screen and input | `QemuGfxState`, `GfxEventQueue`, `InputEvent`, `add_gfx_to_linker` | [09](09-display-and-input.md) |
 | `src/qemu_keymap.rs` | winit key codes to Linux evdev codes | `keycode_to_evdev` | [09](09-display-and-input.md) |

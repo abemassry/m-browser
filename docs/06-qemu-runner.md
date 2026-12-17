@@ -368,6 +368,6 @@ on stderr; resuming a checkpoint with it fails.
 | It recompiles at every start | `cannot cache the compiled module: ...` (directory not writable), or `cached ... unusable` each time | Fix the directory's permissions or set `XDG_CACHE_HOME`; delete the cached files |
 | Abort with ENOMEM while RAM is free; H near 65,000 | Too many memory mappings | Look for `moved QEMU to a fresh store` lines; lower `QEMU_MIGRATE_AFTER`; or raise the limit: `sudo sysctl -w vm.max_map_count=262144` |
 | `[qemu-jit] compile: instantiation failed: ...` about instances | More than 150,000 instances in one Store, e.g. `QEMU_MIGRATE_AFTER` set above that | Keep `QEMU_MIGRATE_AFTER` well below 150,000, or raise `qemu_store_limits()` with it |
-| `moved QEMU to a fresh store` every few seconds | Heavy TB churn: many TB buffer flushes (`[qemu-wasi] TB buffer flush #N`) | Keep `-accel tcg,tb-size=256`; see [12-profiling.md](12-profiling.md) |
+| `moved QEMU to a fresh store` every few seconds | Heavy TB churn: many TB buffer flushes (`[qemu-wasi] TB buffer flush #N`) | Use `-accel tcg,tb-size=512` (m-browser's default; `QEMU_TB_SIZE`); see [12-profiling.md](12-profiling.md) |
 | `QEMU did not quit within 10s; stopping it` | Shutdown stuck | The disk image may not be closed cleanly; check the guest's file systems at the next boot |
 | `step failed:` with a wasm backtrace | QEMU trapped (assertion, `abort()`, bad memory access) | See [14-testing-and-debugging.md](14-testing-and-debugging.md) |

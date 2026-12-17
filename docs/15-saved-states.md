@@ -319,6 +319,13 @@ size, modification time) of every file in its qcow2 backing chain.
 Before a resume, `prepare_resume()` checks the module's SHA-256, those
 files, and the stream's length and CRC32.
 
+**Note:** QEMU's stream is QEMU's own migration format: guest memory and
+device state, not QEMU's wasm memory. Another build of the same QEMU
+version, with a changed code generator say, can load it, though the
+SHA-256 check refuses it. For measuring such a change on a saved workload,
+`QEMU_RESUME_WITH=<wasm>` resumes with that build and skips the module
+check only.
+
 ### How it works: `src/qemu_save.rs`
 
 | Part | What it does |
@@ -534,7 +541,7 @@ QEMU's messages start with `[qemu]`; a failed request is reported as
 | `disk ... is not one of QEMU's -drive file= arguments` | A disk added another way (`-hda`, `drive_add`); the copy could not be started on its frozen image |
 | `saving failed; QEMU said: ...` | QEMU's migration failed; the guest goes on, on its new overlays |
 | `... changed since the checkpoint was saved (...); its disk would not match its memory` | A frozen image, or a file under it, was written, replaced or resized |
-| `... has changed since the checkpoint was saved (SHA-256 ...)` | Another QEMU at that path: a checkpoint resumes only with the QEMU that saved it |
+| `... has changed since the checkpoint was saved (SHA-256 ...)` | Another QEMU at that path: a checkpoint resumes only with the QEMU that saved it (`QEMU_RESUME_WITH` overrides this, for experiments) |
 | `... is damaged (QEMU's state fails its check)`, `... is truncated` | The stream after the manifest is not as written |
 | `loading ... failed: ...` | QEMU could not load the stream, with `info migrate`'s output |
 
@@ -654,6 +661,7 @@ cargo test --release --offline -- saved_state wasm_headless qemu_save   # the 32
 | `qemu_save::tests::paths_map_between_host_and_qemu` | Paths through the preopens, both ways |
 | `qemu_save::tests::backing_chains_are_followed` | A qcow2 chain with an absolute and a relative backing file |
 | `qemu_save::tests::a_checkpoint_is_checked_before_resuming` | A good checkpoint; then a damaged stream, a `--wasm-headless` file, a changed frozen image, a changed module |
+| `qemu_save::tests::the_translation_buffer_size_is_replaced` | `set_tb_size()` (`QEMU_TB_SIZE`, default 512 MiB): `tb-size=` replaced or added in `-accel tcg,...`, other accelerators left alone |
 
 The test programs are WAT (wasm's text form) in
 `src/saved_state/testdata/`: `count.wat` and `writer.wat`, and their

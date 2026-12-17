@@ -104,15 +104,18 @@ ones stay for older QEMU builds. Exact signatures:
 3. Otherwise copy the bytes into an `Arc<[u8]>` (out of bounds: log, 0).
 4. Lock the shared `JitCache`, and `collect_background()`: move finished
    background compiles into the module cache, rejected ones into `failed`.
-5. Get the Module according to the `LoadMode` (next section), or return.
+5. Get the TB's code, a `TbCode` (its batch and export), according to
+   the `LoadMode` (next section), or return.
 6. Unlock. Find QEMU's function table (`guest_table`, else the caller's
    `__indirect_function_table` export).
-7. Instantiate: directly with `[memory, table]` if the module imports only
-   `env.buffer` and `env.table`, else through `legacy_linker`.
-8. Get the `start` export with type `(i32) -> (i32)`.
+7. The batch's instance in this Store (`batch_instances`), or a new one
+   (`instantiate_batch()`): directly with `[memory, table]` if the module
+   imports only `env.buffer` and `env.table`, else through
+   `legacy_linker`; `instances_in_store += 1`.
+8. Get the TB's export, `t<k>` or `start`, with type `(i32) -> (i32)`.
 9. `guest_table.grow(1, start)`: the new slot's index is the handle.
-10. Record it: `instances_in_store += 1`, `modules[handle]`,
-    `by_key[bytes] = handle`. Return the handle.
+10. Record it: `modules[handle]`, `by_key[bytes] = handle`. Return the
+    handle.
 
 Any failure in steps 6 to 9 is logged (`[qemu-jit] compile: ...`) and
 returns 0.
@@ -142,16 +145,16 @@ run, behind `Arc<Mutex<...>>`) holds them:
 | Field | Purpose |
 |---|---|
 | `engine` | For compiling |
-| `module_cache`, `module_cache_order` | Compiled modules keyed by their wasm bytes, and their insertion order: a FIFO (a hit does not refresh an entry) |
+| `module_cache`, `module_cache_order` | Each TB's `TbCode` (batch and export) keyed by its wasm bytes, and their insertion order: a FIFO (a hit does not refresh an entry) |
 | `compiler` | The `BackgroundCompiler`, started on the first `Async` miss |
 | `stats_compiled`, `stats_compile_time`, `stats_by_size` | Synchronous compiles: count, time, and count/time/bytes by module size (<512 B, <1 KiB, <2 KiB, <4 KiB, larger) |
 | `stats_cache_hits` | Loads served by the module cache |
 
 `cache_module` drops the oldest entry once `MODULE_CACHE_MAX` (18,000)
-modules are cached. The bound exists because every live module holds
-about two memory mappings, which count against `vm.max_map_count` together
-with the modules still used by a Store (see
-[06-qemu-runner.md](06-qemu-runner.md)). `shrink_module_cache(keep)` drops
+TBs are cached. The bound exists because every live module holds about two
+memory mappings, which count against `vm.max_map_count` together with the
+modules still used by a Store (see [06-qemu-runner.md](06-qemu-runner.md));
+a batch's module lives while any of its TBs is cached or instantiated. `shrink_module_cache(keep)` drops
 the oldest down to `keep`; the runner halves the cache when mappings stay
 high after a move. An evicted module stays mapped as long as an instance
 in some Store uses it.
@@ -176,7 +179,9 @@ QEMU's thread (jit_load, Async miss)       qemu-jit-0 .. qemu-jit-N-1
 
 - Threads: `QEMU_JIT_THREADS`, else a quarter of the host's CPUs, clamped
   to 1..4 (at least 1 either way). Log:
-  `[qemu-jit] compiling TBs in the background on N threads`.
+  `[qemu-jit] compiling TBs in the background on N threads, in batches of
+  up to 64`. Each thread compiles a batch at a time
+  ([below](#batches-many-tbs-in-one-module-srcqemu_jit_mergers)).
 - `jobs`: an unbounded channel of module bytes. The workers share its
   receiver behind a mutex, held only while waiting for the next job.
 - `done`: finished compiles, collected by QEMU's thread(s) during
@@ -192,6 +197,121 @@ dropped. Compiling in the background made QEMU about 7% faster and removed
 the ~1 ms stalls of QEMU's thread at each compile. `QEMU_JIT_ASYNC=0`
 (read by QEMU) turns it off.
 
+## The disk cache: compiled TBs across sessions (src/qemu_jit_disk.rs)
+
+A resumed QEMU, a web tab say, starts with an empty module cache. Every TB
+of the guest's programs is interpreted again until it has run 5000 times,
+then compiled again, although the guest code, and so the TB's wasm bytes,
+are the same as in the last session. `DiskCache` keeps Cranelift's output
+on disk, keyed by those bytes, so the next QEMU that meets a TB loads its
+machine code in microseconds, at the first `wasi_jit_load_cached` query
+(after `QEMU_JIT_WARM`, 50 runs) instead of after 5000 interpreted runs
+and a compile.
+
+```text
+~/.cache/m-browser/tb-<engine hash>.pack          (-speed.pack: QEMU_JIT_OPT)
+  "MBTBPACK" version u32 (2)
+  record*: "TBB2" | TB count n u32 | merged u8, 3 zero bytes | code length u32
+           | n x (key hash u64, key length u32) | the n keys (TBs' wasm bytes)
+           | code (one serialized Module) | CRC32
+```
+
+A record is one compiled batch ([next section](#batches-many-tbs-in-one-module-srcqemu_jit_mergers)):
+TB k of a merged record is the module's export `t<k>`; an unmerged record
+holds one TB, exported as `start`.
+
+| Step | What happens |
+|---|---|
+| First use in the process | `DiskCache::shared()` opens the pack and reads only the record headers: an index from each key's hash to its record and position. A torn record at the end (m-browser killed while writing) is cut off; a pack of another version is started afresh |
+| Miss in the module cache | `JitCache::load_from_disk()`: read the record, check the CRC and that the stored key is exactly the TB's bytes (a hash collision cannot run the wrong code), `Module::deserialize`, and put every TB of the batch in the module cache: a resumed guest is likely to need the others soon |
+| Compile | `TbCompiler::compile_batch()` appends each new batch (`store_batch()`), until the pack reaches `QEMU_JIT_DISK_CACHE_MB` |
+
+Why it is safe to load machine code from a file: the file name carries
+the engine's `precompile_compatibility_hash()`, so another wasmtime version
+or other engine settings use another pack, and wasmtime checks again on
+`deserialize`. The file is written only by m-browser, in the user's own
+cache directory.
+
+Measured on the web checkpoint (four pages opened by typing their address,
+seconds from typing to the page drawn, average over the four):
+
+| Run | Average |
+|---|---|
+| Before the disk cache | 49.8 s |
+| First run with it (filling the pack, 5,400 TBs, 76 MiB) | 54.1 s |
+| Later runs (5,800 TBs loaded at about 50 us each) | 37.1 s, 40.7 s |
+
+Single pages vary by 5 s or more from run to run (other programs on the
+host), so compare averages over several pages and runs.
+
+**Pitfall:** the first version stored one module per TB. Every TB a
+earlier session had compiled was then loaded at its 50th run, so many
+more modules were alive at once than before; past about 22,000 the
+process exceeded the 45,000 memory mappings at which vCPUs move to fresh
+Stores (`MAP_COUNT_SOFT_LIMIT`), 59 to 128 moves per run, and pages took
+85-91 s instead of 37. Batches are what keep the number of modules down.
+
+**Note:** the disk cache helps the CachedOnly query only because the host
+answers it from disk: QEMU's code is unchanged, and so is every saved
+state.
+
+### Optimized TBs: QEMU_JIT_OPT=speed
+
+QEMU's engine compiles TBs with `OptLevel::None`, because compile time
+mattered most when every session compiled everything again. With
+`QEMU_JIT_OPT=speed`, `TbCompiler` compiles TBs with a second engine with
+the same settings and `OptLevel::Speed`, and loads the result into QEMU's
+engine, as `load_qemu_module()` does for QEMU itself. Compiles are slower,
+but they run on the background threads, and with the disk cache each TB is
+compiled once for all later sessions. Optimized code goes into its own
+pack (`-speed.pack`), because the compatibility hash ignores the
+optimization level.
+
+Measured the same way, later runs averaged 37.4 s: no gain that stands out
+from the noise, which says that the quality of the TBs' machine code is not
+what limits a page load. It stays off by default, as an experiment.
+
+## Batches: many TBs in one module (src/qemu_jit_merge.rs)
+
+Every wasmtime `Module` maps its machine code with mappings of its own,
+about two, and Linux allows a process 65,530 (`vm.max_map_count`). The
+runner moves QEMU to fresh Stores above 45,000, which throws away every TB
+instance ([06-qemu-runner.md](06-qemu-runner.md)). So the number of
+compiled modules alive at once, not compile time, limits how much guest
+code can run compiled. The answer is to compile TBs together:
+
+```text
+qemu-jit-N thread                          JitCache
+  jobs.recv(): first TB                      module_cache: TB bytes -> TbCode
+  more for QEMU_JIT_BATCH_MS (10 ms),          TbCode = (Arc<TbBatch>, Some(k) | None)
+    at most BATCH_MAX (64)                   QemuJitState (per Store)
+  merge() -> one module, exports t0..tN-1      batch_instances: TbBatch id -> Instance
+  Module::new (one compile)                  jit_load: instance of the batch (made on
+  disk.store_batch(all N keys, code)           first use), export t<k>, table slot
+  done += N x (key, TbCode)
+```
+
+`merge()` copies each TB's types one after the other, so TB k's type i
+becomes `base_k + i`, and renumbers the only module-relative immediates a
+TB body has: the type indices of `call_indirect` (helper calls) and
+`return_call_indirect`. To find them it walks every instruction; it knows
+the subset QEMU's backend emits (the one its interpreter accepts) and a
+few more. On anything else (other sections, imports that differ, an
+unknown opcode) it returns `None`, and the TBs are compiled one by one.
+If a merged module fails to compile, `compile_batch()` compiles its TBs
+one by one too, so one bad TB cannot fail the others.
+
+Measured on 2,000 real TBs (taken from a pack): merged in batches of 64,
+compiling took 95 us per TB, against 690 us one by one. The fixed cost of
+a module dominates for code this small.
+
+| Item | Purpose |
+|---|---|
+| `TbBatch` | A compiled module and an id, shared (`Arc`) by its TBs' `TbCode`s |
+| `TbCode` | A TB's batch and export: `t<k>` (merged) or `start` |
+| `batch_instances` | One instance per batch per Store; `instances_in_store` counts these |
+| `background_batches()` | Modules made by background compiles, in the JIT statistics |
+
 ## QemuJitState: instances in one Store
 
 | Field | Purpose |
@@ -199,7 +319,8 @@ the ~1 ms stalls of QEMU's thread at each compile. `QEMU_JIT_ASYNC=0`
 | `cache` | The shared `JitCache` |
 | `modules` | Handle to `CompiledTB { instance, start_func }`, for the legacy `wasi_jit_call` and the check in `wasi_jit_drop` |
 | `by_key` | Module bytes to handle, for this Store |
-| `instances_in_store` | TB instances created in this Store; the runner moves to a fresh Store when it is high |
+| `batch_instances` | The instance of each batch (`TbBatch` id) in this Store |
+| `instances_in_store` | Batch instances created in this Store; the runner moves to a fresh Store when it is high |
 | `stats_shared` | Loads served by `by_key` |
 
 **Why identical TBs can share one instance and one table slot.** A TB
@@ -214,8 +335,9 @@ more slowly.
 
 That is also why `wasi_jit_drop` frees nothing: other TBs may use the same
 handle, and a slot cannot be reused while any TB in QEMU might still hold
-its index. `reset_for_new_store()` clears `modules`, `by_key` and
-`instances_in_store` when the runner moves QEMU to a fresh Store.
+its index. `reset_for_new_store()` clears `modules`, `by_key`,
+`batch_instances` and `instances_in_store` when the runner moves QEMU to a
+fresh Store.
 
 ## Instantiation without a Linker, and legacy_linker
 
@@ -322,6 +444,51 @@ locals (temporaries and TCG's registers); a `loop` whose blocks are guarded
 by a block-pointer local, and helper calls as `i32.const <table index>`
 then `call_indirect`.
 
+## Measurements: page times
+
+Measured with the headless runner on the web checkpoint: four pages
+opened by typing their address (seconds from the first key to the page
+drawn, averaged), the variants run in turn within each round so that
+the load of other programs on the host hits them alike.
+
+| Variant | Round 1 | Round 2 | Flushes | Memory mappings |
+|---|---|---|---|---|
+| Previous release (256 MiB buffer, one module per TB) | 30.6 s | 28.5 s | 10 | 7,700-8,400 |
+| Batches, disk cache, 512 MiB buffer (the default) | 17.1 s | 14.3 s | 2 | about 8,900 |
+| ... and `QEMU_JIT_HOT=1000` | 16.3 s | 16.1 s | 2 | 13,000-24,000 |
+| ... and `QEMU_JIT_BATCH_MS=50` | 13.9 s | 15.3 s | 2-3 | about 27,000 |
+
+The two flushes left happen while the checkpoint resumes. All variants
+share one disk pack, so a variant that compiles more TBs (HOT=1000) also
+speeds up the runs after it; round 2 shows the defaults alone at 14.3 s.
+
+Where the time went, before these changes (QEMU_PROFILE, vCPU 0):
+
+| Where | Share |
+|---|---|
+| Idle, waiting for work (`qemu_wait_io_event`) | about 40% |
+| The TCG interpreter (`interp_exec`) | 35% |
+| Translating guest code (`tb_gen_code`) | 6% |
+| Running TBs and looking them up | about 6% |
+
+So most busy time went to running TBs in the interpreter and translating
+them again after flushes. The bigger buffer removes the flushes; the disk
+cache makes code compiled in earlier sessions available at a TB's 50th
+run instead of its 5,000th.
+
+Tried, and not kept:
+
+| Change | Result |
+|---|---|
+| `QEMU_JIT_OPT=speed` (Cranelift optimizing TBs) | No gain: TBs are short, and the time is not in their code |
+| `QEMU_JIT_HOT=1000` | No clear gain; three times the memory mappings, closer to the Store moves at 45,000 |
+| Longer batch window (`QEMU_JIT_BATCH_MS=50`) | Within noise |
+| Chaining TBs in QEMU (`return_call_indirect` to the next TB instead of returning to the loop) | 11% slower (36.0 s against 32.3 s); a tail call through a table is dearer than the return and lookup it saves |
+| 1024 MiB buffer | Like 512 MiB in this workload; QEMU's resident memory grew from about 2 to 3.6 GB |
+
+**Note:** the 512 MiB buffer costs about 400 MiB more host memory per
+web tab than 256 MiB. Set `QEMU_TB_SIZE=256` on hosts short of memory.
+
 ## Tuning knobs
 
 | Knob | Read by | Default | Effect |
@@ -330,11 +497,15 @@ then `call_indirect`.
 | `QEMU_JIT_WARM` | QEMU | 50 | Runs before QEMU asks for a module the host still has |
 | `QEMU_JIT_ASYNC=0` | QEMU | on | Compile synchronously, on QEMU's thread |
 | `QEMU_JIT_THREADS` | m-browser | CPUs / 4, 1..4 | Background compiler threads |
+| `QEMU_JIT_BATCH_MS` | m-browser | 10 | How long a compiler thread gathers a batch (up to 64 TBs) |
+| `QEMU_JIT_DISK_CACHE=off` | m-browser | on | No compiled TBs on disk |
+| `QEMU_JIT_DISK_CACHE_MB` | m-browser | 1024 | Size limit of the pack; new TBs are not stored beyond it |
+| `QEMU_JIT_OPT=speed` | m-browser | unoptimized | Compile TBs with `OptLevel::Speed` (own pack) |
 | `QEMU_WASM_OPT` | m-browser | unset | `speed`: optimize TBs too; `none`: QEMU unoptimized ([06-qemu-runner.md](06-qemu-runner.md)) |
 | `QEMU_MIGRATE_AFTER` | m-browser | 100000 | TB instances per Store before a move |
 | `QEMU_JIT_STATS`, `QEMU_JIT_DUMP` | m-browser | off | Statistics every minute; module dumps |
 | `MODULE_CACHE_MAX` | constant | 18,000 | Compiled modules kept |
-| `-accel tcg,tb-size=<MiB>` | QEMU option | 256 in the GUI | Translated-code buffer. Too small: frequent `[qemu-wasi] TB buffer flush` and recompiles |
+| `-accel tcg,tb-size=<MiB>` | QEMU option | 512 when m-browser starts or resumes QEMU (`QEMU_TB_SIZE`, `qemu_save::DEFAULT_TB_SIZE_MIB`) | Translated-code buffer. Too small: frequent `[qemu-wasi] TB buffer flush` and recompiles |
 
 All variables are listed in
 [reference/environment-variables.md](reference/environment-variables.md);

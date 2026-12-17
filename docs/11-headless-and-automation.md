@@ -109,7 +109,7 @@ writer closes it, so each `echo ... > fifo` works.
 | `!pause`, `!continue` | Stop the guest, let it run again |
 | `!save` | Write a checkpoint ([15-saved-states.md](15-saved-states.md#qemu-checkpoints)); the guest goes on |
 | `!monitor CMD` | Run QEMU monitor command CMD (as typed at `(qemu)`), and print its output to standard error |
-| `!url ADDRESS` | The keys a web tab sends its Chromium ([05-browser-ui.md](05-browser-ui.md#web-tabs)): Ctrl+L, the address and Enter, all queued at once. For a guest resumed from a web checkpoint, it opens the address |
+| `!url ADDRESS` | The keys a web tab sends its Chromium ([05-browser-ui.md](05-browser-ui.md#web-tabs)): Ctrl+L, a pause of 0.7 s, then the address and Enter one character every 40 ms (`qemu_keymap::spawn_url_typist`). For a guest resumed from a web checkpoint, it opens the address |
 
 X and Y are pixels of the zoomed frame, the same pixels as the
 `QEMU_SNAPSHOT` image, so you can measure positions on a snapshot. B is a
@@ -206,7 +206,7 @@ QEMU_SNAPSHOT=$HOME/vm-test/screen.png QEMU_QUIT_AFTER=900 \
 ./target/release/m-browser --qemu-headless --preopen "$HOME/vm-test=/out" \
     qemu-system-x86_64.wasm -L /bios \
     -drive file=/out/disk.qcow2,format=qcow2 -m 1024 \
-    -accel tcg,tb-size=256 -device qemu-xhci -device usb-tablet \
+    -accel tcg,tb-size=512 -device qemu-xhci -device usb-tablet \
     -monitor vc -serial vc -nic user \
     > ~/vm-test/stdout.log 2> ~/vm-test/stderr.log
 ```
@@ -230,7 +230,7 @@ QEMU_SNAPSHOT=$HOME/vm-test/screen.png \
 ./target/release/m-browser --qemu-headless --preopen "$HOME/vm-test=/out" \
     qemu-system-x86_64.wasm -L /bios \
     -drive file=/out/disk.qcow2,format=qcow2 -m 1024 \
-    -accel tcg,tb-size=256 -monitor vc -serial vc -nic user \
+    -accel tcg,tb-size=512 -monitor vc -serial vc -nic user \
     > ~/vm-test/qemu.log 2>&1 &
 # once screen.png shows the login prompt:
 echo root > /tmp/type.fifo
@@ -269,7 +269,7 @@ QEMU_QUIT_AFTER=$((limit + 60)) \
 ./target/release/m-browser --qemu-headless --preopen "$out=/out" \
     qemu-system-x86_64.wasm -L /bios \
     -drive file=/out/disk.qcow2,format=qcow2 -m 1024 \
-    -accel tcg,tb-size=256 -serial file:/out/serial.log -nic user \
+    -accel tcg,tb-size=512 -serial file:/out/serial.log -nic user \
     > "$out/qemu.log" 2>&1 &
 pid=$!
 waited=0

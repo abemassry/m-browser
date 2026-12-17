@@ -224,8 +224,9 @@ once:
 4. Close the setup tab.
 
 Now enter an address in any tab. Its QEMU resumes from the checkpoint in
-about 2 s, and m-browser types the address into Chromium; the first page
-can take up to a minute while QEMU translates Chromium's code again.
+about 2 s, and m-browser types the address into Chromium; a page
+takes about 15-20 s to appear (the first session after an update of
+m-browser fills the compiled-code cache and takes 30-45 s).
 When you quit, the tabs are kept in `m-browser-session.json`; at the next
 start only the focused tab loads, the others when you open them
 ([05-browser-ui.md](05-browser-ui.md#web-tabs)).
@@ -243,7 +244,7 @@ QEMU_SNAPSHOT=$HOME/vm-test/screen.png QEMU_QUIT_AFTER=300 \
 ./target/release/m-browser --qemu-headless --preopen "$HOME/vm-test=/out" \
     qemu-system-x86_64.wasm -L /bios \
     -drive file=/out/disk.qcow2,format=qcow2 -m 1024 \
-    -accel tcg,tb-size=256 -device qemu-xhci -device usb-tablet \
+    -accel tcg,tb-size=512 -device qemu-xhci -device usb-tablet \
     -monitor vc -serial vc -nic user
 ```
 

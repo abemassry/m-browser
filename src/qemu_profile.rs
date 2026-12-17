@@ -129,6 +129,14 @@ pub fn configure(config: &mut wasmtime::Config) -> bool {
 
 /// Start profiling QEMU's module on this thread (QEMU's), if configured.
 pub fn start(engine: &Engine, qemu: &Module) {
+    start_labelled(engine, qemu, String::new());
+}
+
+/// Start profiling on this thread, a vCPU thread of the multi-threaded QEMU
+/// say, whose reports and stack files carry `label` ("vCPU 0").
+pub fn start_labelled(engine: &Engine, qemu: &Module, label: String) {
+    // One ticker for all threads: each tick passes every Store's deadline.
+    static TICKER: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
     let Some(settings) = settings() else { return };
     if !CONFIGURED.load(Ordering::Relaxed) {
         return;
@@ -138,7 +146,18 @@ pub fn start(engine: &Engine, qemu: &Module) {
             eprintln!("[qemu-profile] cannot create {}: {e}", dir.display());
         }
     }
+    let mut ticker = TICKER.lock().unwrap();
+    if let Some(stop) = ticker.as_ref().filter(|stop| !stop.load(Ordering::Relaxed)) {
+        let stop = stop.clone();
+        drop(ticker);
+        eprintln!("[qemu-profile{}] sampling", tag(&label));
+        PROFILER.with(|p| *p.borrow_mut() = Some(Profiler::new(settings, qemu.clone(), stop, label)));
+        ACTIVE.set(true);
+        return;
+    }
     let stop = Arc::new(AtomicBool::new(false));
+    *ticker = Some(stop.clone());
+    drop(ticker);
     {
         let engine = engine.clone();
         let stop = stop.clone();
@@ -155,13 +174,19 @@ pub fn start(engine: &Engine, qemu: &Module) {
             .expect("cannot start the profiler's ticker thread");
     }
     eprintln!(
-        "[qemu-profile] sampling every {:?}, reporting every {} s{}",
+        "[qemu-profile{}] sampling every {:?}, reporting every {} s{}",
+        tag(&label),
         settings.interval,
         settings.every.as_secs(),
         settings.dir.as_ref().map_or(String::new(), |d| format!(", stacks in {}", d.display()))
     );
-    PROFILER.with(|p| *p.borrow_mut() = Some(Profiler::new(settings, qemu.clone(), stop)));
+    PROFILER.with(|p| *p.borrow_mut() = Some(Profiler::new(settings, qemu.clone(), stop, label)));
     ACTIVE.set(true);
+}
+
+/// " vCPU 0" for the label "vCPU 0", nothing for none.
+fn tag(label: &str) -> String {
+    if label.is_empty() { String::new() } else { format!(" {label}") }
 }
 
 /// Install the sampling hooks on a store that QEMU runs in. Needed for every
@@ -170,15 +195,33 @@ pub fn attach<T: 'static>(store: &mut Store<T>) {
     if !CONFIGURED.load(Ordering::Relaxed) {
         return;
     }
+    attach_sampling(store);
+    store.call_hook(|ctx, hook| {
+        on_transition(&ctx, hook);
+        Ok(())
+    });
+}
+
+/// Like `attach`, but without the call hook, for Stores whose call hook is
+/// taken already (the multi-threaded QEMU's: `install_store_hooks()` in
+/// qemu_threads.rs), and which must call `transition` from theirs.
+pub fn attach_sampling<T: 'static>(store: &mut Store<T>) {
+    if !CONFIGURED.load(Ordering::Relaxed) {
+        return;
+    }
     store.set_epoch_deadline(1);
     store.epoch_deadline_callback(|ctx| {
         sample(&ctx);
         Ok(UpdateDeadline::Continue(1))
     });
-    store.call_hook(|ctx, hook| {
-        on_transition(&ctx, hook);
-        Ok(())
-    });
+}
+
+/// A call between wasm and the host, from a Store's call hook: times host
+/// calls while this thread is being profiled; does nothing otherwise.
+pub fn transition(store: impl AsContext, hook: CallHook) {
+    if ACTIVE.get() {
+        on_transition(store, hook);
+    }
 }
 
 /// Stop profiling on this thread, printing the last (partial) window.
@@ -280,6 +323,8 @@ struct Window {
 
 struct Profiler {
     settings: Settings,
+    /// The thread, in reports: "" for QEMU's main thread, "vCPU 0"...
+    label: String,
     qemu: Module,
     stop: Arc<AtomicBool>,
     started: Instant,
@@ -301,10 +346,11 @@ struct Profiler {
 }
 
 impl Profiler {
-    fn new(settings: Settings, qemu: Module, stop: Arc<AtomicBool>) -> Self {
+    fn new(settings: Settings, qemu: Module, stop: Arc<AtomicBool>, label: String) -> Self {
         let now = Instant::now();
         Self {
             settings,
+            label,
             qemu,
             stop,
             started: now,
@@ -421,16 +467,17 @@ impl Profiler {
         let outside = self_of(&self.outside);
         let mut out = String::new();
         use std::fmt::Write as _;
+        let p = format!("[qemu-profile{}]", tag(&self.label));
         let _ = writeln!(
             out,
-            "[qemu-profile] window {} ({from:.0}-{to:.0} s): {} samples, {:.0} host calls/s",
+            "{p} window {} ({from:.0}-{to:.0} s): {} samples, {:.0} host calls/s",
             self.window_number,
             w.samples,
             w.host_calls as f64 / (to - from).max(1e-9)
         );
         let _ = writeln!(
             out,
-            "[qemu-profile]   guest code {:.1}%, QEMU's own code {:.1}%, host calls {:.1}% \
+            "{p}   guest code {:.1}%, QEMU's own code {:.1}%, host calls {:.1}% \
              (idle {:.1}, JIT compile {:.1}, JIT instantiate {:.1}, display {:.1}, other {:.1}), \
              outside QEMU {:.1}%",
             pct(guest),
@@ -445,21 +492,23 @@ impl Profiler {
         );
         let mut by_self: Vec<(&Arc<str>, &u64)> = w.self_ns.iter().collect();
         by_self.sort_by(|a, b| b.1.cmp(a.1));
-        let _ = writeln!(out, "[qemu-profile]    self%  total%  function (by self time)");
+        let _ = writeln!(out, "{p}    self%  total%  function (by self time)");
         for (name, ns) in by_self.iter().take(self.settings.top) {
             let total = w.total_ns_by.get(*name).copied().unwrap_or(0);
-            let _ = writeln!(out, "[qemu-profile]   {:6.2}  {:6.2}  {name}", pct(**ns), pct(total));
+            let _ = writeln!(out, "{p}   {:6.2}  {:6.2}  {name}", pct(**ns), pct(total));
         }
         let mut by_total: Vec<(&Arc<str>, &u64)> = w.total_ns_by.iter().collect();
         by_total.sort_by(|a, b| b.1.cmp(a.1));
-        let _ = writeln!(out, "[qemu-profile]    self%  total%  function (by total time)");
+        let _ = writeln!(out, "{p}    self%  total%  function (by total time)");
         for (name, ns) in by_total.iter().take(self.settings.top) {
-            let _ = writeln!(out, "[qemu-profile]   {:6.2}  {:6.2}  {name}", pct(self_of(name)), pct(**ns));
+            let _ = writeln!(out, "{p}   {:6.2}  {:6.2}  {name}", pct(self_of(name)), pct(**ns));
         }
         eprint!("{out}");
 
         if let Some(dir) = &self.settings.dir {
-            let path = dir.join(format!("window-{:03}.folded", self.window_number));
+            let thread = self.label.replace(' ', "");
+            let thread = if thread.is_empty() { String::new() } else { format!("-{thread}") };
+            let path = dir.join(format!("window-{:03}{thread}.folded", self.window_number));
             let result = std::fs::File::create(&path).and_then(|mut f| {
                 for (stack, ns) in &w.folded {
                     // Flame graph tools want integer weights: microseconds.

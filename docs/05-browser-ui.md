@@ -349,9 +349,11 @@ closed.
 an overlay of its own and loads the state. When the Saver reports
 `Report::Resumed`, `QemuTab::tick()` shows the window and types the
 address (`QemuTab::type_url()`): Ctrl+L, which moves the keyboard to
-Chromium's address bar and selects what is there, then the address and
-Enter, from `qemu_keymap::chord_events()` and `text_events()`. QEMU's
-display delivers them six per refresh. In a web tab that already runs, a
+Chromium's address bar and selects what is there, then, after 0.7 s, the
+address and Enter, a character every 40 ms
+(`qemu_keymap::spawn_url_typist()`, on a thread of its own). Queued all
+at once, the first characters reached the busy guest before the address
+bar had the focus, and were lost. In a web tab that already runs, a
 new address is only typed (`TabProgram::open_url()`); back and forward
 type the earlier address again. Without a web checkpoint, a web address
 shows a page explaining how to make one (`NO_WEB_CHECKPOINT`).
@@ -362,7 +364,7 @@ shows a page explaining how to make one (`NO_WEB_CHECKPOINT`).
 | Booting the copy until Chromium is idle | about 5 to 6 minutes |
 | Saving the web checkpoint | a few seconds; about 0.9 GB |
 | A web tab: resuming | about 2 s |
-| Its first page drawn | up to a minute: a resumed QEMU starts with no translated code and translates Chromium's again |
+| A page drawn | about 15-20 s, from typing the address into Chromium's address bar to the page drawn; 30-45 s in the first session after an update, while the compiled-TB disk cache fills ([07-jit-host.md](07-jit-host.md)) |
 
 **Disk files.** Each web tab's QEMU writes an overlay,
 `qemu-system-x86_64-<UTC>-0-<tab id>.disk0.qcow2`, which grows with
@@ -518,7 +520,7 @@ the image a GUI QEMU is using.
 | `-L /bios` | Firmware directory: `./pc-bios`, preopened as `/bios` |
 | `-drive file=/data/m.qcow2,format=qcow2` | The disk image in the working directory |
 | `-m 1024` | 1 GiB of guest RAM. With QEMU's default 128 MiB the desktop swaps constantly and X stalls long enough for the guest kernel to drop keystrokes; with 512 MiB, starting Chromium kept the kernel busy reclaiming memory. All of QEMU's memory must fit in wasm32's 4 GiB |
-| `-accel tcg,tb-size=256` | TCG is QEMU's translator of guest code; this gives it a 256 MiB translation buffer. With 64 MiB the buffer filled up every few seconds while the desktop started, discarding all translated code; costs ~400 MiB more host memory |
+| `-accel tcg,tb-size=512` | TCG is QEMU's translator of guest code; this gives it a 512 MiB translation buffer (`QEMU_TB_SIZE` overrides it, for resumed checkpoints too). With 64 MiB the buffer filled up every few seconds while the desktop started, and with 256 MiB every 20-30 s while Chromium loaded pages, each time discarding all translated code; 512 MiB costs ~400 MiB more host memory than 256 |
 | `-device qemu-xhci`, `-device usb-tablet` | A USB controller and a USB tablet, an absolute pointing device, so the guest pointer follows the host's; XHCI has no 1 kHz polling timer, unlike the older UHCI controller |
 | `-monitor vc`, `-serial vc` | QEMU's monitor (its command prompt) and the guest's serial port as text consoles: Ctrl+Alt+2 and Ctrl+Alt+3; Ctrl+Alt+1 returns to the guest screen |
 | `-nic user` | User-mode networking from `src/qemu_net.rs`. `QEMU_NIC` replaces the value, e.g. `user,hostfwd=tcp:127.0.0.1:2222-:22` ([10-networking.md](10-networking.md)) |

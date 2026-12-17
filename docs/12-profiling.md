@@ -2,15 +2,16 @@
 
 **What this covers.** The sampling profiler built into m-browser
 (`src/qemu_profile.rs`): how it works, how to switch it on, how to read its
-report and turn its output into flame graphs, what it cannot see (in
-particular the multi-threaded QEMU), and the project's other timing tools.
+report and turn its output into flame graphs, what it cannot see, how it
+follows the multi-threaded QEMU (one report per vCPU), and the project's
+other timing tools.
 Read it before optimising QEMU or m-browser's host code, so that you
 measure first.
 
 ## Summary
 
 ```text
-ticker thread "qemu-profile"          QEMU's thread (single-threaded build)
+ticker thread "qemu-profile"          QEMU's thread, or each vCPU's (threaded)
 every QEMU_PROFILE_MS (1 ms):         compiled wasm checks the epoch at every
   TICK += 1                             function entry and loop header
   engine.increment_epoch()  -------->   deadline passed -> callback:
@@ -44,7 +45,7 @@ time* is time during which it was anywhere on the stack.
    ./target/release/m-browser --qemu-headless --preopen "$HOME/vm-test=/out" \
        ../qemu-wasi/qemu-build/qemu-system-x86_64 -L /bios \
        -drive file=/out/disk.qcow2,format=qcow2 -m 1024 \
-       -accel tcg,tb-size=256 -device qemu-xhci -device usb-tablet \
+       -accel tcg,tb-size=512 -device qemu-xhci -device usb-tablet \
        -monitor vc -serial vc -nic user 2> /tmp/prof/stderr.log
    ```
 
@@ -196,40 +197,37 @@ merged them into their callers. Only QEMU's thread is sampled, so
 background compiles (`wasi_jit_load_async`), the network thread and the
 UI do not appear.
 
-## Limitation: single-threaded build only
+## The multi-threaded build: one report per vCPU
 
-The profiler follows one thread. With the multi-threaded QEMU, which is
-the build installed by default, `run_wasm_module()` prints
+With the multi-threaded QEMU, the build installed by default, each vCPU
+runs on a thread of its own with Stores of its own. `run_vcpu()` in
+`src/qemu_threads.rs` starts a profiler on each of them
+(`start_labelled()`, labelled `vCPU 0`, `vCPU 1`...) and gives every new
+Store an epoch deadline (`attach_sampling()`). One ticker thread serves
+all of them. Each vCPU prints its own report, and with `QEMU_PROFILE_DIR`
+writes `window-NNN-vCPU0.folded` and so on:
 
 ```text
-[qemu] QEMU_PROFILE does not follow the multi-threaded QEMU's vCPU threads
+[qemu] QEMU_PROFILE: each vCPU thread reports separately ([qemu-profile vCPU N])
+[qemu-profile vCPU 0] window 1 (0-40 s): 24941 samples, 36633 host calls/s
+[qemu-profile vCPU 0]   guest code 4.9%, QEMU's own code 93.4%, host calls 1.7% ...
 ```
 
-and gives no report: the vCPUs run on threads with Stores of their own,
-which `start()` and `attach()` never see, and `QemuThreads::new_store()`
-sets their epoch deadline out of reach. The epoch checks are still
-compiled in, so unset `QEMU_PROFILE` there.
+QEMU's main thread (timers, devices, the display) runs no TBs and is not
+profiled.
 
-To profile, use the single-threaded build: headless, run qemu-wasi's
-`qemu-build/qemu-system-x86_64` directly (Quick start); for the GUI,
-install it temporarily:
+A vCPU that has nothing to do waits in `qemu_wait_io_event()`. The wait
+sleeps, which the profiler cannot sample, so the sleep is charged to where
+the thread wakes up: `__pthread_mutex_lock` under `qemu_cond_wait_impl`.
+Read that share as idle time, not as lock contention.
 
-```sh
-# in the qemu-wasi directory
-make install             # single-threaded build into ../m-browser
-# ... profile with QEMU_PROFILE=1 ./target/release/m-browser ...
-make THREADS=1 install   # back to the multi-threaded build
-```
-
-Keep in mind that the two builds schedule work differently (the
-single-threaded one runs the vCPU in time slices inside the main loop),
-so a profile of one does not describe the other in every detail.
-
-**Pitfall:** extending the profiler to threads takes more than calling
-`attach()` on every Store. Its state is thread-local, and a Store has a
-single call hook, which the threaded build already uses to release the
-shared WASI lock (`install_store_hooks()` in `src/qemu_threads.rs`);
-`attach()` would replace it.
+**Pitfall:** a Store has a single call hook, and the threaded build's
+(`install_store_hooks()`) releases the shared WASI lock on every return
+from the host. `attach()` installs a hook of its own and would replace it:
+a vCPU would then hold the WASI lock while it runs guest code, and the
+main loop's file and clock calls would wait for it (guest keys got lost,
+and pages stopped loading). So vCPU Stores get `attach_sampling()`, and
+`install_store_hooks()` calls `qemu_profile::transition()` itself.
 
 ## Adding a host-work category
 

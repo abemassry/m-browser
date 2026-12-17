@@ -191,16 +191,10 @@ fn spawn_fifo_typist(path: std::path::PathBuf, queue: GfxEventQueue, control: cr
 }
 
 /// `!url ADDRESS`: the keys a web tab sends to its Chromium
-/// (`QemuTab::type_url` in tab_program.rs), all queued at once: QEMU's
-/// display delivers them a few per refresh.
+/// (`qemu_keymap::spawn_url_typist`).
 fn open_url(queue: &GfxEventQueue, url: &str) {
-    use crate::qemu_keymap::{chord_events, text_events, KEY_L, KEY_LEFTCTRL};
     eprintln!("[headless] opening {url}");
-    let mut events = chord_events(KEY_LEFTCTRL, KEY_L);
-    events.extend(text_events(&format!("{url}\n")));
-    if let Ok(mut q) = queue.lock() {
-        q.extend(events);
-    }
+    crate::qemu_keymap::spawn_url_typist(queue.clone(), url.to_string());
 }
 
 /// Pause and save commands for the FIFO typist (see qemu_save.rs):

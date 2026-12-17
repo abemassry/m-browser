@@ -24,7 +24,7 @@ Start with [01-overview.md](01-overview.md).
 |---|---|
 | [05-browser-ui.md](05-browser-ui.md) | The window, tabs and the programs they run (paused in the background), Markdown pages, web tabs (Chromium in QEMU from the web checkpoint), the session kept between runs |
 | [06-qemu-runner.md](06-qemu-runner.md) | Loading QEMU, driving it step by step, moving it to fresh memory |
-| [07-jit-host.md](07-jit-host.md) | Compiling QEMU's generated code: caches, background compilers |
+| [07-jit-host.md](07-jit-host.md) | Compiling QEMU's generated code: caches (also on disk, across sessions), background compilers, optimized TBs |
 | [08-threads.md](08-threads.md) | Hosting the multi-threaded QEMU: threads, Stores, shared state |
 | [09-display-and-input.md](09-display-and-input.md) | Frames from QEMU to the window; keyboard and mouse to QEMU |
 | [10-networking.md](10-networking.md) | The guest's virtual network: DHCP, DNS, UDP, TCP, ping, port forwarding |

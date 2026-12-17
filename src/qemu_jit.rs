@@ -36,6 +36,38 @@ struct CompiledTB {
     start_func: TypedFunc<(i32,), (i32,)>,
 }
 
+/// A compiled module holding one or more TBs (see qemu_jit_merge.rs).
+pub struct TbBatch {
+    module: Module,
+    /// Tells batches apart in a Store's `batch_instances`.
+    id: u64,
+}
+
+impl TbBatch {
+    fn new(module: Module) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self { module, id: NEXT.fetch_add(1, Ordering::Relaxed) })
+    }
+}
+
+/// Where a TB's machine code is: its batch, and its export there.
+#[derive(Clone)]
+pub struct TbCode {
+    batch: Arc<TbBatch>,
+    /// `Some(k)`: export `t<k>` of a merged module; `None`: export `start`
+    /// of a module of its own.
+    index: Option<u32>,
+}
+
+impl TbCode {
+    fn export(&self) -> std::borrow::Cow<'static, str> {
+        match self.index {
+            Some(k) => crate::qemu_jit_merge::export_name(k).into(),
+            None => "start".into(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 //  JIT State
 // ---------------------------------------------------------------------------
@@ -45,14 +77,18 @@ struct CompiledTB {
 /// multi-threaded build, see qemu_threads.rs).
 pub struct JitCache {
     engine: Engine,
+    /// Compiles TB modules (optimized or not, QEMU_JIT_OPT).
+    tb_compiler: TbCompiler,
     /// Compiled TB modules keyed by their wasm bytes. A `Module` belongs to
     /// the Engine, not a Store, so after a Store migration a TB whose code is
     /// unchanged only needs re-instantiating, not recompiling. Bounded FIFO:
     /// every live Module holds executable memory mappings.
-    module_cache: BytesMap<Module>,
+    module_cache: BytesMap<TbCode>,
     module_cache_order: VecDeque<Arc<[u8]>>,
     /// Compiles TB modules on other threads for wasi_jit_load_async.
     compiler: Option<BackgroundCompiler>,
+    /// Compiled TBs kept on disk across runs (qemu_jit_disk.rs).
+    pub disk: Option<Arc<crate::qemu_jit_disk::DiskCache>>,
     /// Statistics, reported at each Store migration.
     pub stats_compiled: u64,
     pub stats_cache_hits: u64,
@@ -73,6 +109,9 @@ pub struct QemuJitState {
     /// instance, and instances, which only a Store migration frees, pile up
     /// far more slowly.
     by_key: BytesMap<u32>,
+    /// The instance of each batch (`TbBatch::id`) in the current Store: the
+    /// TBs of a batch share one.
+    batch_instances: HashMap<u64, Instance>,
     /// TB module instances created in the current Store. Wasmtime frees
     /// instances only when their Store is dropped, so this grows until the
     /// runtime moves QEMU into a fresh Store (see `wasm::migrate_store`).
@@ -81,25 +120,131 @@ pub struct QemuJitState {
     pub stats_shared: u64,
 }
 
+/// Turns a TB's wasm bytes into a Module of QEMU's engine.
+///
+/// QEMU's engine compiles without optimizations (`OptLevel::None`): a TB
+/// is compiled at most once per session, and quickly. With QEMU_JIT_OPT=speed
+/// TBs are compiled by a second engine with the same settings but
+/// `OptLevel::Speed`, then loaded into QEMU's engine, as QEMU's own module
+/// is (`load_qemu_module` in wasm.rs): the code is better, the compile
+/// slower. That suits the background threads, and the disk cache, which
+/// pays the compile once for every later session.
+#[derive(Clone)]
+struct TbCompiler {
+    engine: Engine,
+    /// The optimizing engine, with QEMU_JIT_OPT=speed.
+    speed: Option<Engine>,
+}
+
+impl TbCompiler {
+    /// QEMU_JIT_OPT=speed.
+    fn optimizing() -> bool {
+        std::env::var("QEMU_JIT_OPT").as_deref() == Ok("speed")
+    }
+
+    fn new(engine: &Engine) -> Self {
+        Self::with_opt(engine, Self::optimizing())
+    }
+
+    fn with_opt(engine: &Engine, optimize: bool) -> Self {
+        let speed = optimize
+            .then(|| {
+                let mut config = engine.config().clone();
+                config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+                Engine::new(&config)
+                    .inspect_err(|e| eprintln!("[qemu-jit] no optimizing engine ({e:#}); TBs unoptimized"))
+                    .ok()
+            })
+            .flatten();
+        Self { engine: engine.clone(), speed }
+    }
+
+    /// Compile one module; with QEMU_JIT_OPT=speed, also its serialized
+    /// form (made anyway, and what the disk cache stores).
+    fn compile_module(&self, wasm: &[u8]) -> Result<(Module, Option<Vec<u8>>)> {
+        let Some(speed) = &self.speed else {
+            return Ok((Module::new(&self.engine, wasm)?, None));
+        };
+        let code = speed.precompile_module(wasm)?;
+        // SAFETY: `code` was just made by precompile_module, from an engine
+        // with QEMU's engine's settings (only the optimization level
+        // differs, which wasmtime does not check, and which does not change
+        // what the code does).
+        let module = unsafe { Module::deserialize(&self.engine, &code) }?;
+        Ok((module, Some(code)))
+    }
+
+    /// Compile TBs together, as one merged module, and keep it in `disk` if
+    /// given. If they cannot be merged, or the merged module does not
+    /// compile, each TB is compiled on its own, so that one bad TB does not
+    /// fail the others. One result per TB, in order.
+    fn compile_batch(&self, wasms: &[Arc<[u8]>], disk: Option<&crate::qemu_jit_disk::DiskCache>) -> Vec<Result<TbCode>> {
+        let refs: Vec<&[u8]> = wasms.iter().map(|w| &w[..]).collect();
+        if let Some(merged) = crate::qemu_jit_merge::merge(&refs) {
+            match self.compile_module(&merged) {
+                Ok((module, code)) => {
+                    if let Some(disk) = disk {
+                        disk.store_batch(&refs, true, || code.or_else(|| module.serialize().ok()));
+                    }
+                    let batch = TbBatch::new(module);
+                    return (0..wasms.len() as u32)
+                        .map(|k| Ok(TbCode { batch: batch.clone(), index: Some(k) }))
+                        .collect();
+                }
+                Err(e) if wasms.len() == 1 => return vec![Err(e)],
+                Err(_) => {} // find the culprit below
+            }
+        }
+        refs.iter()
+            .map(|wasm| {
+                let (module, code) = self.compile_module(wasm)?;
+                if let Some(disk) = disk {
+                    disk.store_batch(&[wasm], false, || code.or_else(|| module.serialize().ok()));
+                }
+                Ok(TbCode { batch: TbBatch::new(module), index: None })
+            })
+            .collect()
+    }
+}
+
 /// Compiles TB modules on worker threads, so that QEMU's thread does not
 /// stop for each one (Cranelift takes about a millisecond per TB); QEMU
 /// keeps interpreting a TB until its module is ready (wasi_jit_load_async).
 struct BackgroundCompiler {
     jobs: std::sync::mpsc::Sender<Arc<[u8]>>,
     /// Finished compiles, collected by QEMU's thread (`collect`).
-    done: Arc<Mutex<Vec<(Arc<[u8]>, Option<Module>)>>>,
+    done: Arc<Mutex<Vec<(Arc<[u8]>, Option<TbCode>)>>>,
     /// Queued or being compiled.
     pending: BytesSet,
     /// Modules the compiler rejected; QEMU keeps those TBs interpreted.
     failed: BytesSet,
     compiled: Arc<AtomicU64>,
+    /// Modules the TBs were compiled into.
+    batches: Arc<AtomicU64>,
     compile_ns: Arc<AtomicU64>,
+}
+
+/// TBs compiled together at most (see `batch_wait` for how long a compiler
+/// thread waits for more after the first): a batch costs one module's memory mappings and
+/// fixed compile cost instead of one per TB (see qemu_jit_merge.rs), and a
+/// few milliseconds are nothing next to the 5000 interpreted runs that made
+/// the TB hot.
+const BATCH_MAX: usize = 64;
+
+/// How long a compiler thread gathers a batch: QEMU_JIT_BATCH_MS, default
+/// 10 ms. TBs become hot in a trickle, so longer waits give bigger batches.
+fn batch_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let ms = std::env::var("QEMU_JIT_BATCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        Duration::from_millis(ms)
+    })
 }
 
 impl BackgroundCompiler {
     /// Start `threads` compiler threads (QEMU_JIT_THREADS, default: a
     /// quarter of the host's CPUs, 1 to 4).
-    fn start(engine: &Engine) -> Self {
+    fn start(tb_compiler: &TbCompiler, disk: Option<Arc<crate::qemu_jit_disk::DiskCache>>) -> Self {
         let threads = std::env::var("QEMU_JIT_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -112,54 +257,75 @@ impl BackgroundCompiler {
         let rx = Arc::new(Mutex::new(rx));
         let done = Arc::new(Mutex::new(Vec::new()));
         let compiled = Arc::new(AtomicU64::new(0));
+        let batches = Arc::new(AtomicU64::new(0));
         let compile_ns = Arc::new(AtomicU64::new(0));
         for i in 0..threads {
-            let (engine, rx, done) = (engine.clone(), rx.clone(), done.clone());
-            let (compiled, compile_ns) = (compiled.clone(), compile_ns.clone());
+            let (tb_compiler, rx, done, disk) = (tb_compiler.clone(), rx.clone(), done.clone(), disk.clone());
+            let (compiled, batches, compile_ns) = (compiled.clone(), batches.clone(), compile_ns.clone());
             std::thread::Builder::new()
                 .name(format!("qemu-jit-{i}"))
                 .spawn(move || loop {
-                    // The lock is only held while waiting for the next job.
-                    let job = rx.lock().ok().and_then(|rx| rx.recv().ok());
-                    let Some(wasm) = job else { return };
+                    // The lock is only held while gathering a batch: the
+                    // first job, then whatever else comes within batch_wait().
+                    let jobs = rx.lock().ok().and_then(|rx| {
+                        let mut jobs = vec![rx.recv().ok()?];
+                        let deadline = Instant::now() + batch_wait();
+                        while jobs.len() < BATCH_MAX {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            match rx.recv_timeout(left) {
+                                Ok(job) => jobs.push(job),
+                                Err(_) => break,
+                            }
+                        }
+                        Some(jobs)
+                    });
+                    let Some(jobs) = jobs else { return };
                     let started = Instant::now();
-                    let module = Module::new(&engine, &wasm[..]);
+                    let results = tb_compiler.compile_batch(&jobs, disk.as_deref());
                     compile_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    compiled.fetch_add(1, Ordering::Relaxed);
-                    if let Err(e) = &module {
-                        eprintln!("[qemu-jit] background compile failed: {e:#}");
-                    }
+                    compiled.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+                    let mut modules: Vec<u64> = results.iter().flatten().map(|c| c.batch.id).collect();
+                    modules.dedup();
+                    batches.fetch_add(modules.len() as u64, Ordering::Relaxed);
                     if let Ok(mut done) = done.lock() {
-                        done.push((wasm, module.ok()));
+                        for (wasm, result) in jobs.into_iter().zip(results) {
+                            if let Err(e) = &result {
+                                eprintln!("[qemu-jit] background compile failed: {e:#}");
+                            }
+                            done.push((wasm, result.ok()));
+                        }
                     }
                 })
                 .expect("cannot start a JIT compiler thread");
         }
-        eprintln!("[qemu-jit] compiling TBs in the background on {threads} threads");
+        let opt = if tb_compiler.speed.is_some() { ", optimized" } else { "" };
+        eprintln!("[qemu-jit] compiling TBs in the background on {threads} threads, in batches of up to {BATCH_MAX}{opt}");
         Self {
             jobs,
             done,
             pending: BytesSet::default(),
             failed: BytesSet::default(),
             compiled,
+            batches,
             compile_ns,
         }
     }
 }
 
-/// Maximum number of compiled TB modules kept for reuse.
-/// Each cached module holds about two memory mappings, which count against
-/// vm.max_map_count (usually 65,530) together with modules still used by
-/// the current Store (up to MIGRATE_AFTER_INSTANCES).
+/// Maximum number of compiled TBs kept for reuse. A batch's module (about
+/// two memory mappings, which count against vm.max_map_count, usually
+/// 65,530) lives as long as one of its TBs is cached or instantiated.
 const MODULE_CACHE_MAX: usize = 18_000;
 
 impl JitCache {
     pub fn new(engine: &Engine) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             engine: engine.clone(),
+            tb_compiler: TbCompiler::new(engine),
             module_cache: BytesMap::default(),
             module_cache_order: VecDeque::new(),
             compiler: None,
+            disk: crate::qemu_jit_disk::DiskCache::shared(engine, TbCompiler::optimizing()),
             stats_compiled: 0,
             stats_cache_hits: 0,
             stats_compile_time: std::time::Duration::ZERO,
@@ -185,7 +351,7 @@ impl JitCache {
     }
 
     /// Add a compiled module to the bounded module cache.
-    fn cache_module(&mut self, key: Arc<[u8]>, module: Module) {
+    fn cache_module(&mut self, key: Arc<[u8]>, module: TbCode) {
         if self.module_cache.len() >= MODULE_CACHE_MAX {
             if let Some(old) = self.module_cache_order.pop_front() {
                 self.module_cache.remove(&old);
@@ -196,14 +362,18 @@ impl JitCache {
         }
     }
 
-    /// Return the compiled module for `wasm`, compiling it on a cache miss.
-    fn get_or_compile(&mut self, wasm: &[u8]) -> Result<Module> {
+    /// Return the compiled code of `wasm`, compiling it on a cache miss.
+    fn get_or_compile(&mut self, wasm: &[u8]) -> Result<TbCode> {
         if let Some(m) = self.module_cache.get(wasm) {
             self.stats_cache_hits += 1;
             return Ok(m.clone());
         }
+        if let Some(module) = self.load_from_disk(wasm) {
+            return Ok(module);
+        }
         let started = std::time::Instant::now();
-        let module = Module::new(&self.engine, wasm)?;
+        let key: Arc<[u8]> = wasm.into();
+        let module = self.tb_compiler.compile_batch(&[key.clone()], self.disk.as_deref()).pop().expect("one result")?;
         let took = started.elapsed();
         crate::qemu_profile::add_host_work(crate::qemu_profile::HostWork::JitCompile, took);
         self.stats_compile_time += took;
@@ -220,9 +390,20 @@ impl JitCache {
         entry.1 += took;
         entry.2 += wasm.len() as u64;
         dump_tb_module(self.stats_compiled, wasm);
-
-        self.cache_module(wasm.into(), module.clone());
+        self.cache_module(key, module.clone());
         Ok(module)
+    }
+
+    /// A TB compiled by an earlier QEMU run, from the disk cache. Its whole
+    /// batch goes into the module cache.
+    fn load_from_disk(&mut self, wasm: &[u8]) -> Option<TbCode> {
+        let loaded = self.disk.as_ref()?.load(&self.engine, wasm)?;
+        let batch = TbBatch::new(loaded.module);
+        for (k, key) in loaded.keys.into_iter().enumerate() {
+            let index = loaded.merged.then_some(k as u32);
+            self.cache_module(key, TbCode { batch: batch.clone(), index });
+        }
+        Some(TbCode { batch, index: loaded.merged.then_some(loaded.index) })
     }
 
     /// Move finished background compiles into the module cache.
@@ -250,8 +431,9 @@ impl JitCache {
 
     /// Queue `key` for compiling in the background, unless it is already.
     fn compile_in_background(&mut self, key: &[u8]) {
-        let engine = self.engine.clone();
-        let compiler = self.compiler.get_or_insert_with(|| BackgroundCompiler::start(&engine));
+        let tb_compiler = self.tb_compiler.clone();
+        let disk = self.disk.clone();
+        let compiler = self.compiler.get_or_insert_with(|| BackgroundCompiler::start(&tb_compiler, disk));
         if compiler.pending.contains(key) {
             return;
         }
@@ -264,6 +446,11 @@ impl JitCache {
     /// TB modules compiled in the background so far, and the time it took.
     pub fn background_compiled(&self) -> u64 {
         self.compiler.as_ref().map_or(0, |c| c.compiled.load(Ordering::Relaxed))
+    }
+
+    /// Modules the background compiles made (several TBs each, merged).
+    pub fn background_batches(&self) -> u64 {
+        self.compiler.as_ref().map_or(0, |c| c.batches.load(Ordering::Relaxed))
     }
 
     pub fn background_compile_time(&self) -> Duration {
@@ -280,6 +467,7 @@ impl QemuJitState {
             cache,
             modules: HashMap::new(),
             by_key: BytesMap::default(),
+            batch_instances: HashMap::new(),
             instances_in_store: 0,
             stats_shared: 0,
         }
@@ -291,6 +479,7 @@ impl QemuJitState {
     pub fn reset_for_new_store(&mut self) {
         self.modules.clear();
         self.by_key.clear();
+        self.batch_instances.clear();
         self.instances_in_store = 0;
     }
 }
@@ -692,7 +881,7 @@ fn jit_load(
     let mut guard = cache.lock().unwrap();
     let jit = &mut *guard;
     jit.collect_background();
-    let module = match mode {
+    let code = match mode {
         LoadMode::Compile => match jit.get_or_compile(&wasm_bytes) {
             Ok(m) => m,
             Err(e) => {
@@ -707,11 +896,15 @@ fn jit_load(
                 return 0;
             }
         },
-        LoadMode::CachedOnly | LoadMode::Async => match jit.module_cache.get(&wasm_bytes[..]) {
-            Some(m) => {
-                jit.stats_cache_hits += 1;
-                m.clone()
-            }
+        LoadMode::CachedOnly | LoadMode::Async => match jit
+            .module_cache
+            .get(&wasm_bytes[..])
+            .cloned()
+            .inspect(|_| jit.stats_cache_hits += 1)
+            // Compiled by an earlier run: as good as a cache hit.
+            .or_else(|| jit.load_from_disk(&wasm_bytes))
+        {
+            Some(m) => m,
             None if mode == LoadMode::CachedOnly => return 0,
             None => {
                 if jit.compiler.as_ref().is_some_and(|c| c.failed.contains(&wasm_bytes[..])) {
@@ -724,12 +917,7 @@ fn jit_load(
     };
     drop(guard);
 
-    // Resolve the TB module's imports:
-    //   env.buffer : QEMU's linear memory
-    //   env.table  : QEMU's function table. Current QEMU builds call
-    //                helpers with call_indirect through it, so helper
-    //                calls never leave wasm.
-    //   helper.N   : per-helper host trampolines (older QEMU builds)
+    // The batch's instance in this Store, made on first use.
     let guest_table = match caller.data().guest_table {
         Some(t) => t,
         None => match caller.get_export("__indirect_function_table") {
@@ -740,45 +928,29 @@ fn jit_load(
             }
         },
     };
-    let direct_imports: Option<Vec<Extern>> = module
-        .imports()
-        .map(|imp| match (imp.module(), imp.name()) {
-            ("env", "buffer") => Some(memory.to_extern()),
-            ("env", "table") => Some(Extern::Table(guest_table)),
-            _ => None,
-        })
-        .collect();
-    let instantiated = match direct_imports {
-        // The usual case: pass the imports directly, no Linker needed.
-        Some(imports) => Instance::new(caller.as_context_mut(), &module, &imports),
+    let instance = match caller.data().jit.batch_instances.get(&code.batch.id) {
+        Some(&instance) => instance,
         None => {
-            let helper_indices = match read_helper_indices(caller, helpers_ptr, helpers_len) {
-                Some(h) => h,
-                None => return 0,
-            };
-            match legacy_linker(caller, &module, memory.to_extern(), guest_table, &helper_indices) {
-                Some(tb_linker) => tb_linker.instantiate(caller.as_context_mut(), &module),
+            match instantiate_batch(caller, &code.batch.module, memory, guest_table, helpers_ptr, helpers_len) {
+                Some(instance) => {
+                    let jit = &mut caller.data_mut().jit;
+                    jit.batch_instances.insert(code.batch.id, instance);
+                    jit.instances_in_store += 1;
+                    instance
+                }
                 None => return 0,
             }
         }
     };
-
-    // Instantiate the TB module
-    let instance = match instantiated {
-        Ok(inst) => inst,
-        Err(e) => {
-            eprintln!("[qemu-jit] compile: instantiation failed: {e}");
-            return 0;
-        }
-    };
-    let Some(start) = instance.get_func(caller.as_context_mut(), "start") else {
-        eprintln!("[qemu-jit] compile: 'start' export not found");
+    let export = code.export();
+    let Some(start) = instance.get_func(caller.as_context_mut(), &export) else {
+        eprintln!("[qemu-jit] compile: '{export}' export not found");
         return 0;
     };
     let start_func = match start.typed::<(i32,), (i32,)>(&*caller) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("[qemu-jit] compile: 'start' has the wrong type: {e}");
+            eprintln!("[qemu-jit] compile: '{export}' has the wrong type: {e}");
             return 0;
         }
     };
@@ -796,10 +968,43 @@ fn jit_load(
     };
 
     let jit = &mut caller.data_mut().jit;
-    jit.instances_in_store += 1;
     jit.modules.insert(handle, CompiledTB { instance, start_func });
     jit.by_key.insert(wasm_bytes, handle);
     handle
+}
+
+/// Instantiate a TB batch's module in the caller's Store, with its imports:
+///   env.buffer : QEMU's linear memory
+///   env.table  : QEMU's function table. Current QEMU builds call helpers
+///                with call_indirect through it, so helper calls never
+///                leave wasm.
+///   helper.N   : per-helper host trampolines (older QEMU builds)
+fn instantiate_batch(
+    caller: &mut Caller<'_, QemuHostState>,
+    module: &Module,
+    memory: GuestMem,
+    guest_table: Table,
+    helpers_ptr: i32,
+    helpers_len: i32,
+) -> Option<Instance> {
+    let direct_imports: Option<Vec<Extern>> = module
+        .imports()
+        .map(|imp| match (imp.module(), imp.name()) {
+            ("env", "buffer") => Some(memory.to_extern()),
+            ("env", "table") => Some(Extern::Table(guest_table)),
+            _ => None,
+        })
+        .collect();
+    let instantiated = match direct_imports {
+        // The usual case: pass the imports directly, no Linker needed.
+        Some(imports) => Instance::new(caller.as_context_mut(), module, &imports),
+        None => {
+            let helper_indices = read_helper_indices(caller, helpers_ptr, helpers_len)?;
+            let tb_linker = legacy_linker(caller, module, memory.to_extern(), guest_table, &helper_indices)?;
+            tb_linker.instantiate(caller.as_context_mut(), module)
+        }
+    };
+    instantiated.inspect_err(|e| eprintln!("[qemu-jit] compile: instantiation failed: {e}")).ok()
 }
 
 /// Read QEMU's array of helper function table indices (u32 LE), which older
@@ -890,4 +1095,61 @@ fn legacy_linker(
         }
     }
     Some(tb_linker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tb(multiply: i32) -> Arc<[u8]> {
+        wat::parse_str(format!(
+            r#"(module (import "env" "buffer" (memory 1)) (import "env" "table" (table 1 funcref))
+                 (func (export "start") (param i32) (result i32)
+                   local.get 0 i32.const {multiply} i32.mul i32.const 1 i32.add))"#
+        ))
+        .unwrap()
+        .into()
+    }
+
+    fn call(engine: &Engine, code: &TbCode, arg: i32) -> i32 {
+        let mut store = wasmtime::Store::new(engine, ());
+        let imports: Vec<Extern> = if code.batch.module.imports().len() == 0 {
+            vec![]
+        } else {
+            let memory = Memory::new(&mut store, wasmtime::MemoryType::new(1, None)).unwrap();
+            let table =
+                Table::new(&mut store, wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 1, None), wasmtime::Ref::Func(None))
+                    .unwrap();
+            vec![memory.into(), table.into()]
+        };
+        let instance = Instance::new(&mut store, &code.batch.module, &imports).unwrap();
+        let f = instance.get_typed_func::<i32, i32>(&mut store, &code.export()).unwrap();
+        f.call(&mut store, arg).unwrap()
+    }
+
+    /// TBs compiled as one batch, optimized by the second engine, load
+    /// into an unoptimized engine like QEMU's and run there; a TB that
+    /// cannot be merged is compiled on its own.
+    #[test]
+    fn optimized_batches_run_in_qemus_engine() {
+        let mut config = wasmtime::Config::default();
+        config.cranelift_opt_level(wasmtime::OptLevel::None);
+        let engine = Engine::new(&config).unwrap();
+        let compiler = TbCompiler::with_opt(&engine, true);
+        assert!(compiler.speed.is_some());
+
+        let codes: Vec<TbCode> = compiler.compile_batch(&[tb(3), tb(5)], None).into_iter().map(Result::unwrap).collect();
+        assert!(Arc::ptr_eq(&codes[0].batch, &codes[1].batch), "one module for both");
+        assert_eq!((codes[0].index, codes[1].index), (Some(0), Some(1)));
+        assert_eq!(call(&engine, &codes[0], 5), 16);
+        assert_eq!(call(&engine, &codes[1], 5), 26);
+
+        // No imports: not shaped like QEMU's TBs, so not merged.
+        let plain: Arc<[u8]> =
+            wat::parse_str(r#"(module (func (export "start") (param i32) (result i32) local.get 0))"#).unwrap().into();
+        let codes = compiler.compile_batch(&[plain], None);
+        let code = codes[0].as_ref().unwrap();
+        assert_eq!(code.index, None);
+        assert_eq!(call(&engine, code, 7), 7);
+    }
 }

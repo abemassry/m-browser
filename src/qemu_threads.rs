@@ -97,6 +97,8 @@ pub fn install_store_hooks(store: &mut Store<QemuHostState>) {
         if matches!(hook, CallHook::ReturningFromHost) {
             ctx.data_mut().release_wasi();
         }
+        // A Store has one call hook: the profiler's work is done from here.
+        crate::qemu_profile::transition(&ctx, hook);
         Ok(())
     });
 }
@@ -222,8 +224,17 @@ impl QemuThreads {
 
         let what = format!("vCPU {cpu}");
         let mut epoch = self.migrate_epoch.load(Ordering::Acquire);
+        if crate::qemu_profile::configured() {
+            if let Some(pre) = self.pre.get() {
+                crate::qemu_profile::start_labelled(&self.engine, pre.module(), what.clone());
+            }
+        }
         loop {
             let mut store = self.new_store();
+            // QEMU_PROFILE: sample this vCPU (new_store() turned sampling
+            // off). Not attach(): it would replace the call hook that
+            // releases the shared WASI lock.
+            crate::qemu_profile::attach_sampling(&mut store);
             let enter = self
                 .instantiate(&mut store)
                 .and_then(|instance| {

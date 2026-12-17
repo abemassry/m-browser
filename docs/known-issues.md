@@ -34,9 +34,14 @@ qemu-wasi repository's docs/known-issues.md.
   "m.qcow2 is in use by another QEMU" in the status bar.  Web tabs are
   not limited: each runs from the web checkpoint on an overlay of its own
   (only memory limits them, about 1.5 to 2 GB each).
-- **A web tab's first page takes up to a minute** to appear: a QEMU
-  resumed from a checkpoint has no translated code yet and translates
-  Chromium's again.  Later pages are faster.
+- **A web page takes about 15-20 s to appear** in a web tab (about 30 s
+  with the settings of the previous release; 30-45 s in the first session
+  after a new wasmtime or new settings, while the compiled-TB disk cache
+  fills).  Most of it is Chromium running on the emulated CPU: each key
+  typed into the address bar runs its suggestions, and drawing even a
+  trivial page takes several seconds.  Native Chromium takes well under
+  a second; see [07-jit-host.md](07-jit-host.md#measurements-page-times)
+  for where the time goes.
 - **Web tabs lose their page state over a restart**: they come back by
   address and reload (a checkpoint per tab would take about 0.9 GB).
   Logins kept only in Chromium's memory are gone; the guest's disk
@@ -127,10 +132,11 @@ qemu-wasi repository's docs/known-issues.md.
 
 ## JIT, runner and profiler
 
-- **`QEMU_PROFILE` does nothing useful with the multi-threaded QEMU** (the
-  one m-browser ships): it does not follow vCPU threads, though it still
-  turns on epoch checks (and so its own module cache entry).  Profile with
-  the single-threaded QEMU ([12-profiling.md](12-profiling.md)).
+- **`QEMU_PROFILE` with the multi-threaded QEMU charges idle time to a
+  lock**: a vCPU waiting for work sleeps in `qemu_wait_io_event()`, and the
+  sleep shows as `__pthread_mutex_lock` self time
+  ([12-profiling.md](12-profiling.md)).  QEMU's main thread is not
+  profiled.
 - **`QEMU_JIT_DUMP` misses modules with background compiling**: modules
   collected in the same batch get the same number and overwrite each
   other.
@@ -143,6 +149,11 @@ qemu-wasi repository's docs/known-issues.md.
 - **The `-smp` check** in `run_wasm_module()` only recognizes the exact
   argument `-smp`; and `-smp 9` or more makes QEMU abort (it has 8
   per-vCPU slots).
+- **The compiled-TB packs only grow**: `~/.cache/m-browser/tb-*.pack`
+  reach up to `QEMU_JIT_DISK_CACHE_MB` (1 GiB) each and are never
+  trimmed or deleted; once full, new TBs are not stored.  A new wasmtime
+  or new engine settings start a new pack and leave the old one behind.
+  Delete them by hand.
 - **`RUST_LOG` has no effect**: env_logger is never initialized.
 
 ## Networking

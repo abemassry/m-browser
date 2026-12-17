@@ -256,6 +256,32 @@ pub fn chord_events(modifier: i32, key: i32) -> Vec<crate::qemu_gfx::InputEvent>
     vec![event(modifier, true), event(key, true), event(key, false), event(modifier, false)]
 }
 
+/// Have the guest's Chromium open `url`, as a person would: Ctrl+L (which
+/// moves the keyboard to its address bar and selects what is there), a
+/// pause while Chromium moves the focus, then the address a character at a
+/// time, and Enter. Queued all at once, the first characters arrived in
+/// the same display refresh as Ctrl+L, before the address bar had the
+/// focus, and were lost (the page got them). Runs on a thread of its own.
+pub fn spawn_url_typist(queue: crate::qemu_gfx::GfxEventQueue, url: String) {
+    std::thread::spawn(move || {
+        let push = |events: Vec<crate::qemu_gfx::InputEvent>| {
+            if let Ok(mut q) = queue.lock() {
+                q.extend(events);
+            }
+        };
+        push(chord_events(KEY_LEFTCTRL, KEY_L));
+        std::thread::sleep(std::time::Duration::from_millis(URL_FOCUS_WAIT_MS));
+        for ch in format!("{url}\n").chars() {
+            push(text_events(&ch.to_string()));
+            std::thread::sleep(std::time::Duration::from_millis(URL_KEY_GAP_MS));
+        }
+    });
+}
+
+/// How long `spawn_url_typist` waits after Ctrl+L, and between characters.
+pub const URL_FOCUS_WAIT_MS: u64 = 700;
+pub const URL_KEY_GAP_MS: u64 = 40;
+
 #[cfg(test)]
 mod tests {
     use super::*;

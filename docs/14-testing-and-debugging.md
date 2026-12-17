@@ -25,11 +25,12 @@ the instruction test exercises the JIT host and the runner.
 
 ```sh
 # from the m-browser directory
-cargo test --release --offline                  # all 54 tests
+cargo test --release --offline                  # all 59 tests (and 1 ignored)
 cargo test --release --offline qemu_net         # the network's 11, below
-cargo test --release --offline -- saved_state wasm_headless qemu_save   # saved states' 32
+cargo test --release --offline -- saved_state wasm_headless qemu_save   # saved states' 34
 cargo test --release --offline -- tab_program wasm::tests app::tests    # tabs' 6
 cargo test --release --offline -- qemu_gfx qemu_keymap                   # display and keys' 5
+cargo test --release --offline qemu_jit                                  # the JIT's 4
 # one test, showing its output:
 cargo test --release --offline qemu_net::tests::tcp_relays_both_ways \
     -- --nocapture
@@ -42,7 +43,7 @@ on 127.0.0.1, and the saved-state tests write their files under the
 system's temporary directory (`TMPDIR`) and remove them. `--release`
 because they move megabytes; `--offline` needs the crates downloaded
 already (drop it otherwise). The first run builds the whole crate in test
-mode. The 32 saved-state tests are listed in
+mode. The 34 saved-state tests are listed in
 [15-saved-states.md](15-saved-states.md#tests). The others:
 
 | Test | Checks |
@@ -58,6 +59,11 @@ mode. The 32 saved-state tests are listed in
 | `qemu_gfx::tests::the_whole_window_is_painted` | `draw_scaled()`: the frame scaled, black around it |
 | `qemu_gfx::tests::host_events_stay_in_the_host` | Window size and repaint events stay in the host; pointer positions use the new size |
 | `qemu_keymap::tests::text_becomes_key_presses` | `text_events()`, `chord_events()`, `char_to_evdev()` |
+| `qemu_jit_disk::tests::compiled_batches_survive_a_restart` | A merged batch stored in a pack loads (with all its TBs) and runs after the pack is reopened; an unmerged one too; a torn record at the end is cut off; a pack of another version is started afresh |
+| `qemu_jit::tests::optimized_batches_run_in_qemus_engine` | `TbCompiler::compile_batch()` with `QEMU_JIT_OPT=speed`'s second engine: two TBs become one module, whose optimized code runs in an unoptimized engine; a module that cannot be merged is compiled on its own |
+| `qemu_jit_merge::tests::merged_tbs_keep_their_helper_types` | Two TB-like modules whose helpers have different types merge, run, and each still checks its own helper type |
+| `qemu_jit_merge::tests::unknown_modules_are_not_merged` | Globals, differing imports, truncated or no modules: `merge()` declines |
+| `qemu_jit_merge::tests::real_tbs_merge_and_compile` (ignored) | With `QEMU_TB_SAMPLES=<dir>` of real TB modules (from `QEMU_JIT_DUMP`): all merge in batches of 64 and compile; prints the time against compiling one by one. Run with `-- --ignored real_tbs --nocapture` |
 
 The network's are:
 
