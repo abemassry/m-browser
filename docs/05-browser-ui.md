@@ -353,7 +353,19 @@ Chromium's address bar and selects what is there, then, after 0.7 s, the
 address and Enter, a character every 40 ms
 (`qemu_keymap::spawn_url_typist()`, on a thread of its own). Queued all
 at once, the first characters reached the busy guest before the address
-bar had the focus, and were lost. In a web tab that already runs, a
+bar had the focus, and were lost.
+
+The typist leaves out `http://` when the host is a domain name
+(`qemu_keymap::typed_address()`): `http://wasi-gfx.dev` is typed as
+`wasi-gfx.dev`. For an address typed without a scheme, Chromium tries
+https first and falls back to http only if https fails. Most sites
+answer plain http with a redirect to https, so typing `http://` cost one
+more connection and round trip before the real request, about 1 s in a
+guest this slow. The scheme stays for IP addresses, single-label hosts
+such as `localhost` and IPv6 literals, which are usually local servers
+without https, and for every scheme other than http.
+
+In a web tab that already runs, a
 new address is only typed (`TabProgram::open_url()`); back and forward
 type the earlier address again. Without a web checkpoint, a web address
 shows a page explaining how to make one (`NO_WEB_CHECKPOINT`).
@@ -364,7 +376,7 @@ shows a page explaining how to make one (`NO_WEB_CHECKPOINT`).
 | Booting the copy until Chromium is idle | about 5 to 6 minutes |
 | Saving the web checkpoint | a few seconds; about 0.9 GB |
 | A web tab: resuming | about 2 s |
-| A page drawn | about 15-20 s, from typing the address into Chromium's address bar to the page drawn; 30-45 s in the first session after an update, while the compiled-TB disk cache fills ([07-jit-host.md](07-jit-host.md)) |
+| A page drawn | about 23 s for `wasi-gfx.dev`, from Ctrl+L to the page drawn (about 6 s of it before the request leaves: typing, and Chromium autocompleting); 27-36 s the first time, while the compiled-TB disk cache fills ([07-jit-host.md](07-jit-host.md)) |
 
 **Disk files.** Each web tab's QEMU writes an overlay,
 `qemu-system-x86_64-<UTC>-0-<tab id>.disk0.qcow2`, which grows with

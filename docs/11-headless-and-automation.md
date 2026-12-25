@@ -109,7 +109,7 @@ writer closes it, so each `echo ... > fifo` works.
 | `!pause`, `!continue` | Stop the guest, let it run again |
 | `!save` | Write a checkpoint ([15-saved-states.md](15-saved-states.md#qemu-checkpoints)); the guest goes on |
 | `!monitor CMD` | Run QEMU monitor command CMD (as typed at `(qemu)`), and print its output to standard error |
-| `!url ADDRESS` | The keys a web tab sends its Chromium ([05-browser-ui.md](05-browser-ui.md#web-tabs)): Ctrl+L, a pause of 0.7 s, then the address and Enter one character every 40 ms (`qemu_keymap::spawn_url_typist`). For a guest resumed from a web checkpoint, it opens the address |
+| `!url ADDRESS` | The keys a web tab sends its Chromium ([05-browser-ui.md](05-browser-ui.md#web-tabs)): Ctrl+L, a pause of 0.7 s, then the address (without `http://` for a domain name: `qemu_keymap::typed_address`) and Enter one character every 40 ms (`qemu_keymap::spawn_url_typist`). For a guest resumed from a web checkpoint, it opens the address |
 
 X and Y are pixels of the zoomed frame, the same pixels as the
 `QEMU_SNAPSHOT` image, so you can measure positions on a snapshot. B is a

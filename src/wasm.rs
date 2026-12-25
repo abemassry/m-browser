@@ -446,6 +446,12 @@ pub fn run_wasm_module(
             wasi_builder.env(&key, &value);
         }
     }
+    // Tell QEMU whether this CPU performs aligned 16-byte loads and stores
+    // atomically, which QEMU cannot find out from inside WebAssembly (see
+    // host_has_atomic128). Unless the user chose with QEMU_ATOMIC128.
+    if std::env::var_os("QEMU_ATOMIC128").is_none() && host_has_atomic128() {
+        wasi_builder.env("QEMU_ATOMIC128", "1");
+    }
 
     // Pre-open directories so the guest can access disk images, etc.
     for (host_path, guest_path) in preopen_dirs {
@@ -660,6 +666,27 @@ fn load_qemu_module(engine: &Engine, config: &Config, wasm_path: &str) -> anyhow
     }
     // SAFETY: just compiled by precompile_module, with these settings.
     unsafe { wasmtime::Module::deserialize(engine, &compiled) }
+}
+
+/// Whether this CPU performs aligned 16-byte loads and stores atomically.
+///
+/// WebAssembly has no 128-bit atomic instructions, so QEMU emulates an x86
+/// guest's 16-byte atomic accesses (SSE loads and stores, which a guest CPU
+/// with AVX guarantees to be atomic) by stopping all other vCPUs and running
+/// that one instruction alone. With QEMU_ATOMIC128=1 it uses wasm's 16-byte
+/// v128 loads and stores instead, which wasmtime compiles to a single SSE
+/// instruction. Intel and AMD guarantee such aligned accesses atomic on
+/// processors with AVX, the same property native QEMU checks before it does
+/// the same (CPUINFO_ATOMIC_VMOVDQA). Other hosts keep the safe default.
+fn host_has_atomic128() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// m-browser's cache: `$XDG_CACHE_HOME/m-browser`, else

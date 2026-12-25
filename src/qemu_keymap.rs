@@ -271,11 +271,31 @@ pub fn spawn_url_typist(queue: crate::qemu_gfx::GfxEventQueue, url: String) {
         };
         push(chord_events(KEY_LEFTCTRL, KEY_L));
         std::thread::sleep(std::time::Duration::from_millis(URL_FOCUS_WAIT_MS));
-        for ch in format!("{url}\n").chars() {
+        for ch in format!("{}\n", typed_address(&url)).chars() {
             push(text_events(&ch.to_string()));
             std::thread::sleep(std::time::Duration::from_millis(URL_KEY_GAP_MS));
         }
     });
+}
+
+/// What to type for `url`: without `http://` when the host is a domain
+/// name. Chromium then tries HTTPS first and falls back to HTTP if the site
+/// has no HTTPS (its "HTTPS upgrades" for typed addresses), which saves the
+/// redirect from HTTP to HTTPS that most sites answer with (about 1 s in
+/// the guest, measured on wasi-gfx.dev).
+/// Chromium does not upgrade IP addresses or single-label hosts such as
+/// `localhost`, so those keep their scheme, as does everything else.
+pub fn typed_address(url: &str) -> &str {
+    let Some(rest) = url.strip_prefix("http://") else { return url };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let name = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+    });
+    let is_domain = name.contains('.')
+        && name.chars().any(|c| c.is_ascii_alphabetic())
+        && !name.starts_with('[')
+        && name.rsplit('.').next().is_some_and(|tld| tld.chars().any(|c| c.is_ascii_alphabetic()));
+    if is_domain { rest } else { url }
 }
 
 /// How long `spawn_url_typist` waits after Ctrl+L, and between characters.
@@ -300,6 +320,13 @@ mod tests {
         );
         let ctrl_l: Vec<(i32, i32)> = chord_events(KEY_LEFTCTRL, KEY_L).iter().map(|e| (e.code, e.value)).collect();
         assert_eq!(ctrl_l, [(29, 1), (38, 1), (38, 0), (29, 0)]);
+        assert_eq!(typed_address("http://wasi-gfx.dev"), "wasi-gfx.dev");
+        assert_eq!(typed_address("http://example.com:8080/a?b#c"), "example.com:8080/a?b#c");
+        assert_eq!(typed_address("http://10.0.2.2:8765/a.html"), "http://10.0.2.2:8765/a.html");
+        assert_eq!(typed_address("http://localhost:3000/"), "http://localhost:3000/");
+        assert_eq!(typed_address("http://[::1]/"), "http://[::1]/");
+        assert_eq!(typed_address("https://example.com"), "https://example.com");
+        assert_eq!(typed_address("example.com"), "example.com");
         assert_eq!(char_to_evdev('/'), Some((53, false)));
         assert_eq!(char_to_evdev(':'), Some((39, true)));
         assert_eq!(char_to_evdev('\u{e9}'), None);

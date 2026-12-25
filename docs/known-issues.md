@@ -149,11 +149,20 @@ qemu-wasi repository's docs/known-issues.md.
 - **The `-smp` check** in `run_wasm_module()` only recognizes the exact
   argument `-smp`; and `-smp 9` or more makes QEMU abort (it has 8
   per-vCPU slots).
-- **The compiled-TB packs only grow**: `~/.cache/m-browser/tb-*.pack`
-  reach up to `QEMU_JIT_DISK_CACHE_MB` (1 GiB) each and are never
-  trimmed or deleted; once full, new TBs are not stored.  A new wasmtime
-  or new engine settings start a new pack and leave the old one behind.
-  Delete them by hand.
+- **A large compiled-TB pack makes QEMU slow, and packs only grow.**
+  `~/.cache/m-browser/tb-*.pack` grows with every session (up to
+  `QEMU_JIT_DISK_CACHE_MB`, 1 GiB) and is never trimmed.  Most of its
+  batches are small (about 4 TBs: a background compiler thread takes what
+  arrives within `QEMU_JIT_BATCH_MS`), and each loaded batch is a module of
+  its own, with about 3 memory mappings.  With a 482 MiB pack (72,578 TBs)
+  a session loaded about 13,000 of them, went past `MAP_COUNT_SOFT_LIMIT`,
+  and moved its vCPUs to fresh Stores over 100 times in a few minutes
+  (`moved to a fresh store` in the log); following a link took up to 50 s
+  instead of 5.  Workaround: delete `~/.cache/m-browser/tb-*.pack` (it is
+  rebuilt as you go; the first session after is a little slower).  The fix
+  is to rewrite the pack into full batches of 64 TBs and keep only the TBs
+  recent sessions used.  A new wasmtime or new engine settings also start
+  a new pack and leave the old one behind.
 - **`RUST_LOG` has no effect**: env_logger is never initialized.
 
 ## Networking
